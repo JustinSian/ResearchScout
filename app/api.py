@@ -26,6 +26,7 @@ from app.labels import label_inst, label_topic
 from app.graph_analytics import (community_of, institution_graph, shortest_path)
 from app.dossiers import dossier as get_dossier, dossiers_summary
 from app import hooks, memory
+from app import user_auth
 from app import obs
 from app import facets as facet_mod
 from app import institutions as inst_mod
@@ -131,15 +132,48 @@ def _chat_allow(ip: str) -> bool:
         return allowed
 
 
+def _client_ip(request: Request | None) -> str:
+    headers = getattr(request, "headers", None) or {}
+    if request is not None and os.environ.get("ST_TRUST_PROXY") == "1":
+        forwarded = (headers.get("x-forwarded-for") or "").strip()
+        if forwarded:
+            return forwarded.split(",")[0].strip() or "unknown"
+    return (request.client.host if request and request.client else "unknown") or "unknown"
+
+
+def _rate_key(request: Request | None) -> str:
+    """P0-4：优先按令牌绑定的 uid 计数，退回可信 IP。"""
+    headers = getattr(request, "headers", None) or {}
+    token = headers.get("x-user-token")
+    uid = user_auth.verify(token)
+    if uid:
+        return f"u:{uid}"
+    return f"ip:{_client_ip(request)}"
+
+
 def _chat_gate(request: Request | None) -> None:
     state = getattr(request, "state", None)
     if state is not None and getattr(state, "chat_rate_checked", False):
         return
-    ip = (request.client.host if request and request.client else "unknown") or "unknown"
-    if not _chat_allow(ip):
+    key = _rate_key(request)
+    if not _chat_allow(key):
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
     if state is not None:
         state.chat_rate_checked = True
+
+
+def _resolve_uid(request: Request | None, uid: str) -> str:
+    """P0-3：配置了令牌密钥后，uid 只能来自 X-User-Token，query 不再可信。"""
+    headers = getattr(request, "headers", None) or {}
+    token = headers.get("x-user-token")
+    if token:
+        bound = user_auth.verify(token)
+        if not bound:
+            raise HTTPException(status_code=401, detail="用户令牌无效或已过期")
+        return bound
+    if user_auth.enabled():
+        raise HTTPException(status_code=401, detail="需要 X-User-Token")
+    return uid
 
 
 @app.middleware("http")
@@ -617,18 +651,33 @@ def task_run(q: str = Query(..., description="自然语言目标，如：比较�
             "report": vfs_read(out["report_path"]) or ""}
 
 
+@app.post("/auth/token")
+def issue_user_token(uid: str, ttl: int = 604800,
+                     _: None = Depends(require_key)) -> dict:
+    """管理端签发用户令牌；令牌把 uid 绑定到 HMAC，客户端不再自填 uid。"""
+    if not user_auth.enabled():
+        raise HTTPException(status_code=503,
+                            detail="未配置 ST_USER_TOKEN_SECRET，用户令牌不可用")
+    if not uid.strip():
+        raise HTTPException(status_code=400, detail="uid 不能为空")
+    return {"uid": uid, "token": user_auth.issue(uid, ttl), "expires_in": ttl}
+
+
 @app.get("/memory/facts")
-def memory_facts(uid: str, as_of: str = "", limit: int = 50) -> dict:
+def memory_facts(uid: str, as_of: str = "", limit: int = 50,
+                 request: Request = None) -> dict:
     """用户的当前（或某个时刻的）有效记忆。"""
     from app import user_memory
+    uid = _resolve_uid(request, uid)
     rows = user_memory.facts(uid, as_of=as_of or None, limit=min(max(limit, 1), 200))
     return {"uid": uid, "as_of": as_of or None, "items": rows, "count": len(rows)}
 
 
 @app.get("/memory/timeline")
-def memory_timeline(uid: str, limit: int = 100) -> dict:
+def memory_timeline(uid: str, limit: int = 100, request: Request = None) -> dict:
     """记忆时间线：事实变更 + 交互记录（前端记忆视图用）。"""
     from app import user_memory
+    uid = _resolve_uid(request, uid)
     return {"uid": uid, "items": user_memory.timeline(uid, limit=min(max(limit, 1), 300))}
 
 
@@ -1031,7 +1080,7 @@ def chat(q: str = Query(..., description="自然语言问题"),
          request: Request = None) -> dict:
     _chat_gate(request)
     # Supervisor 调度：kb / task / web / hybrid，并仲裁合并
-    return _timed_supervise(q, sid, uid)
+    return _timed_supervise(q, sid, _resolve_uid(request, uid))
 
 
 @app.get("/chat")
@@ -1039,7 +1088,7 @@ def chat_get(q: str = Query(..., description="自然语言问题（GET 别名，
              sid: str = Query(""), uid: str = Query(""),
              request: Request = None) -> dict:
     _chat_gate(request)
-    return _timed_supervise(q, sid, uid)
+    return _timed_supervise(q, sid, _resolve_uid(request, uid))
 
 
 @app.get("/agent/tools")
@@ -1068,6 +1117,7 @@ async def chat_stream(q: str = Query(...), sid: str = Query(""),
     叙述由 app/narrate.py 模板生成，每条都绑定真实工具结果，不编造。
     """
     _chat_gate(request)
+    uid = _resolve_uid(request, uid)
     import asyncio
     import json as _json
 

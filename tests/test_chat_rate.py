@@ -27,10 +27,12 @@ def test_different_ips_are_independent(rate):
 
 
 def test_gate_raises_429_on_deny(rate):
+    req = _FakeRequest("9.9.9.9")
+    key = rate._rate_key(req)
     for _ in range(3):
-        rate._chat_allow("9.9.9.9")
+        rate._chat_allow(key)
     with pytest.raises(HTTPException) as ei:
-        rate._chat_gate(_FakeRequest("9.9.9.9"))
+        rate._chat_gate(req)
     assert ei.value.status_code == 429
 
 

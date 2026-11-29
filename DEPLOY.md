@@ -30,6 +30,8 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 | `ST_ADMIN_KEY` | 空 | 管理写操作 key，仅服务端/CLI 使用，不能交给浏览器 |
 | `ST_API_KEY` | 空 | 旧 admin 兼容别名；配置 `ST_ADMIN_KEY` 后不再接受旧值 |
 | `ST_READ_AUTH` | `0` | `1` = 读接口也要 `X-API-Key` |
+| `ST_USER_TOKEN_SECRET` | 空 | 用户令牌签名密钥；配置后 `uid` 只能来自 `X-User-Token` |
+| `ST_TRUST_PROXY` | `0` | `1` = 信任 `X-Forwarded-For`（仅当反代已清洗该头） |
 | `ST_CHAT_BURST` / `ST_CHAT_RPM` | 10 / 30 | `/chat` 每-IP 令牌桶限流 |
 | `ST_OPENALEX_KEY` | 空 | 库自动扩充用（可选） |
 | `ANYSEARCH_API_KEY` | 空 | 联网检索用（可选） |
@@ -40,7 +42,9 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 |---|---|
 | 读接口 | 默认公开；`ST_READ_AUTH=1` 时要求 `X-API-Key: ST_READ_KEY`（服务端 admin 也可读）；漏配读 key 则 503 |
 | 管理写接口（含 `/task`、`/feedback`） | 只接受 `ST_ADMIN_KEY` 或旧别名；未配 503，错误或缺失 403 |
-| `/chat` 前缀（含流式与欢迎接口） | 共享每-IP限流桶（`ST_CHAT_BURST`/`ST_CHAT_RPM`），超额 429；聊天保持零 key demo 可用 |
+| `/chat` 前缀（含流式与欢迎接口） | 共享限流桶（`ST_CHAT_BURST`/`ST_CHAT_RPM`）：有用户令牌按 `uid`，否则按可信 IP；超额 429 |
+| 记忆读接口（`/memory/facts`、`/memory/timeline`） | 配置 `ST_USER_TOKEN_SECRET` 后必须带 `X-User-Token`，`uid` 从令牌解析，query 不可信 |
+| 用户令牌签发（`POST /auth/token`） | 只接受管理 key |
 
 **公网模式**（推荐）：
 
@@ -74,6 +78,22 @@ export ST_ADMIN_KEY=<独立的管理随机串>
 - `GET /metrics` 输出 Prometheus 文本：`researchscout_http_requests_total`、`researchscout_chat_requests_total`、延迟 summary、累计 LLM 成本。
 
 指标是**进程内**计数，重启归零；多 worker 部署需换成 Prometheus 多进程模式或每 worker 单独抓取。
+
+## 用户身份令牌（P0-3）
+
+公网/多用户部署必须设置 `ST_USER_TOKEN_SECRET=<随机串>`，否则 `uid` 仍是客户端自填：
+
+```bash
+# 管理端签发（X-API-Key 用 ST_ADMIN_KEY）
+curl -X POST "http://127.0.0.1:8020/auth/token?uid=alice&ttl=604800" \
+  -H "X-API-Key: $ST_ADMIN_KEY"
+# → {"uid":"alice","token":"...","expires_in":604800}
+
+# 客户端后续请求
+curl "http://127.0.0.1:8020/memory/facts?uid=ignored" -H "X-User-Token: <token>"
+```
+
+令牌是 HMAC 签名（默认 7 天），过期或篡改返回 401；`/chat`、`/memory/*` 的 `uid` 一律以令牌为准，query 里的值被忽略。未设置密钥时保持旧的单机行为（demo/自托管），但公网实例不要这样跑。
 
 ## 数据
 
