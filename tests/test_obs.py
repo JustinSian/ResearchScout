@@ -1,30 +1,54 @@
-"""P0-5：请求 ID、结构化日志、/metrics。"""
+"""P0-5：请求 ID、结构化日志、/metrics（不依赖 TestClient，兼容 CI 的旧 starlette）。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-
-from fastapi.testclient import TestClient
-
-
-def _client():
-    from app.api import app
-
-    return TestClient(app)
+from types import SimpleNamespace
 
 
-def test_request_id_echoed_and_metrics_rendered():
-    with _client() as client:
-        r = client.get("/health", headers={"X-Request-ID": "req-abc-123"})
-        assert r.status_code == 200
-        assert r.headers.get("X-Request-ID") == "req-abc-123"
+class FakeRequest:
+    def __init__(self, path="/health", rid=None, headers=None):
+        hdrs = {"X-Request-ID": rid} if rid else {}
+        hdrs.update(headers or {})
+        self.headers = hdrs
+        self.url = SimpleNamespace(path=path)
+        self.method = "GET"
 
-        m = client.get("/metrics")
-        assert m.status_code == 200
-        body = m.text
-        assert "researchscout_http_requests_total" in body
-        assert 'path="/health"' in body
-        assert 'status="200"' in body
+
+class FakeResponse:
+    def __init__(self, status_code=200):
+        self.status_code = status_code
+        self.headers: dict[str, str] = {}
+
+
+def _call(req, status=200):
+    from app import obs
+
+    async def call_next(_request):
+        return FakeResponse(status)
+
+    return asyncio.run(obs.middleware(req, call_next))
+
+
+def test_request_id_echoed():
+    resp = _call(FakeRequest(rid="req-abc-123"))
+    assert resp.headers.get("X-Request-ID") == "req-abc-123"
+
+
+def test_request_id_generated_when_absent():
+    resp = _call(FakeRequest())
+    assert resp.headers.get("X-Request-ID")
+
+
+def test_metrics_endpoint_is_read_open_and_renders():
+    from app import api
+
+    assert "/metrics" in api._READ_OPEN
+    body = api.metrics().body
+    text = body.decode() if isinstance(body, bytes) else body
+    assert "researchscout_http_requests_total" in text
+    assert "researchscout_chat_requests_total" in text
 
 
 def test_log_is_json_with_request_id_and_no_auth_header():
@@ -39,14 +63,12 @@ def test_log_is_json_with_request_id_and_no_auth_header():
     handler = Capture()
     obs.logger.addHandler(handler)
     try:
-        with _client() as client:
-            client.get("/health", headers={"Authorization": "Bearer sk-SHOULD-NOT-APPEAR",
-                                           "X-Request-ID": "req-log-1"})
+        _call(FakeRequest(rid="req-log-1",
+                          headers={"Authorization": "Bearer sk-SHOULD-NOT-APPEAR"}))
     finally:
         obs.logger.removeHandler(handler)
 
     lines = [json.loads(r.getMessage()) for r in records if r.name == "researchscout"]
-    assert lines, "no structured log emitted"
     entry = [x for x in lines if x.get("path") == "/health"][-1]
     assert entry["request_id"] == "req-log-1"
     blob = json.dumps(lines, ensure_ascii=False)
