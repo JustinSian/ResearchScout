@@ -50,3 +50,6 @@ dist/
 Thumbs.db
 .idea/
 .vscode/
+
+# ---- 本地归档：商业化分析，不进入开源仓库 ----
+docs/internal/

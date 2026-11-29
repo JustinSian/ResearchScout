@@ -1,0 +1,14 @@
+# 统一换行符：仓库在 Windows 上开发、在 Linux 容器里运行，
+# 没有这个文件时 core.autocrlf=true 会把 .sh 转成 CRLF，进容器直接 bad interpreter。
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.db binary
+*.onnx binary
+*.png binary
+*.jpg binary
+*.ps1 text eol=crlf
+*.bat text eol=crlf
