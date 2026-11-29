@@ -8,9 +8,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from app.config import DB_PATH, SCHEMA_PATH
-
-
-_MIGRATED: set[str] = set()
+from app.migrations import (
+    CURRENT_VERSION,
+    check_version,
+    ensure_schema,
+    set_user_version,
+)
 
 
 def connect() -> sqlite3.Connection:
@@ -18,23 +21,20 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
-    # 惰性升级：任何 DB（包括仓库里提交的旧快照）首次打开自动补表/补列。
-    # 顺序：先 migrate 补缺失列（旧表缺列时 executescript 里的索引会失败），
-    #       再 executescript 建缺失的表/索引。
-    key = str(DB_PATH.resolve())
-    if key not in _MIGRATED:
-        migrate(conn)
-        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
-        conn.commit()
-        _MIGRATED.add(key)
+    # P0-7：连接只做兼容性检查，不自动迁移。空库建基线；旧库一次性采纳版本号；
+    # 版本不匹配抛 SchemaVersionError，由 scripts/migrate.py 显式处理。
+    ensure_schema(conn)
+    check_version(conn)
     return conn
 
 
 def init_db() -> None:
+    """写入型入口（采集/构建脚本）：建基线并补列，可安全重复调用。"""
     sql = SCHEMA_PATH.read_text(encoding="utf-8")
     with connect() as conn:
         migrate(conn)
         conn.executescript(sql)
+        set_user_version(conn, CURRENT_VERSION)
         conn.commit()
 
 

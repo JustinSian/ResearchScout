@@ -58,11 +58,31 @@ export ST_ADMIN_KEY=<独立的管理随机串>
   见 `app/ingest_works.py`、`app/build_dossiers.py`；
 - 任何旧库首次打开会自动迁移到当前 schema（`connect()` 惰性升级）。
 
+## Schema 版本与迁移（P0-7）
+
+数据库版本号写在 `PRAGMA user_version`，当前基线为 **1**。连接层只做兼容性检查：
+
+- 空库：自动建表并打基线；
+- 版本化之前的旧库：一次性补列、补缺失表、打基线（只读库不写，保持兼容）；
+- 版本不匹配：直接抛 `SchemaVersionError` 并提示运行迁移，**不会自动升级**。
+
+```bash
+python -m scripts.migrate status --db data/scholar.db
+python -m scripts.migrate up     --db data/scholar.db
+python -m scripts.migrate down --to 1 --db data/scholar.db
+```
+
+迁移前必须先做一次备份（见下节）；`down` 只回滚已注册的迁移，不做破坏性 DROP。容器内的只读 demo 库已打 v1，连接不会写它。
+
 ## 备份与恢复（P0-8）
 
 可写自托管实例的运维目标是 **RPO ≤ 15 分钟 / RTO ≤ 2 小时**。这不是脚本自动提供的保证：必须配置周期任务、将成功快照保存在另一块盘或异地，并演练恢复。建议每 10 分钟启动一轮，要求停写、备份、异盘落盘合计 ≤5 分钟；最近成功快照的起始时间距现在超过 900 秒即视为 RPO 失守。主库、用户记忆、会话库统一参与，不依赖重新采集来补数据。只读演示仍可重拉镜像，无需启用这套调度。
 
 `scripts/backup_sqlite.py`、`scripts/restore_sqlite.py` 仅使用 Python 标准库，不导入应用、不读取 `.env`，不触发迁移。WAL 库使用 SQLite backup API，禁止直接复制 `.db`。三个库必须同时存在；模型配置缺失默认失败，只有明确使用 `--allow-missing-config` 才在 manifest 记录“无配置”。不为缺失的会话/记忆库自动创建空库，避免把意外丢库当成成功备份。
+
+> **两个实操坑**：
+> 1. 全新实例在第一次会话前没有 `chat_ctx.db` / `user_mem.db`，此时备份会按契约失败（`source file missing`）。先跑一次聊天再备份，或明确接受该备份不完整。
+> 2. 检查备份包时**不要**直接用 `sqlite3 backup/scholar.db` 打开——它会在包里生成 `-shm`/`-wal`，restore 会以 `unexpected SQLite sidecar` 拒绝整包。请用 `sqlite3 'file:...?immutable=1'` 或在副本上检查。
 
 先停止 **所有** API worker、采集器和后台写任务，再执行以下命令（Linux 示例，仓库根目录执行；将 `python` 替换为部署使用的 Python）。`--stopped` 是操作者声明，不是跨进程锁；单库快照是一致的，三库只有在全部停写后才具有共同业务边界。
 
