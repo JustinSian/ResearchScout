@@ -58,6 +58,102 @@ export ST_ADMIN_KEY=<独立的管理随机串>
   见 `app/ingest_works.py`、`app/build_dossiers.py`；
 - 任何旧库首次打开会自动迁移到当前 schema（`connect()` 惰性升级）。
 
+## 备份与恢复（P0-8）
+
+可写自托管实例的运维目标是 **RPO ≤ 15 分钟 / RTO ≤ 2 小时**。这不是脚本自动提供的保证：必须配置周期任务、将成功快照保存在另一块盘或异地，并演练恢复。建议每 10 分钟启动一轮，要求停写、备份、异盘落盘合计 ≤5 分钟；最近成功快照的起始时间距现在超过 900 秒即视为 RPO 失守。主库、用户记忆、会话库统一参与，不依赖重新采集来补数据。只读演示仍可重拉镜像，无需启用这套调度。
+
+`scripts/backup_sqlite.py`、`scripts/restore_sqlite.py` 仅使用 Python 标准库，不导入应用、不读取 `.env`，不触发迁移。WAL 库使用 SQLite backup API，禁止直接复制 `.db`。三个库必须同时存在；模型配置缺失默认失败，只有明确使用 `--allow-missing-config` 才在 manifest 记录“无配置”。不为缺失的会话/记忆库自动创建空库，避免把意外丢库当成成功备份。
+
+先停止 **所有** API worker、采集器和后台写任务，再执行以下命令（Linux 示例，仓库根目录执行；将 `python` 替换为部署使用的 Python）。`--stopped` 是操作者声明，不是跨进程锁；单库快照是一致的，三库只有在全部停写后才具有共同业务边界。
+
+```bash
+# researchscout.service 代表你配置的应用服务；后台采集任务也须单独停止。
+sudo systemctl stop researchscout.service
+BACKUP_RESULT=$(python scripts/backup_sqlite.py \
+  --main-db "$PWD/data/scholar.db" \
+  --context-db "$PWD/data/chat_ctx.db" \
+  --memory-db "$PWD/data/user_mem.db" \
+  --model-config "$PWD/data/model_config.json" \
+  --out /mnt/rs-backups --stopped) || exit 1
+BACKUP_DIR="${BACKUP_RESULT#BACKUP_OK }"
+printf '%s\n' "$BACKUP_DIR"
+sudo systemctl start researchscout.service
+# 若备份失败，先调查错误，再由维护者恢复应用；失败不能算新恢复点。
+```
+
+路径必须与实际服务一致：主库默认 `ST_DB` 或 `data/scholar.db`，会话库是主库旁的 `chat_ctx.db`，记忆库支持 `ST_MEM_DB`（见 `app/config.py:30`、`app/context.py:21`、`app/user_memory.py:26`）；CLI 的显式路径优先，脚本不会自动解析 `.env`。三个输入统一以 `scholar.db/chat_ctx.db/user_mem.db` 的名字归档，因此演示库或其他主库文件名需显式 `--main-db`，恢复时需重新设置服务路径。`--out` 是备份根目录，脚本在其下创建 UTC 时间戳目录，只有三库及配置全部校验通过后才发布目录；`.incomplete-*` 不可用于恢复。
+
+每份 manifest 包含版本、开始/完成 UTC 时刻，以及每个文件的 SHA-256、备份时刻和数据库全表行数（配置文件的行数为 `null`）。每个库在备份前、备份后均须 `integrity_check=ok`；主库必须具备六张验收表。模型配置当前可能含密钥（`app/model_config.py:18/68-71`），本轮按恢复需要原样备份，**不打印配置内容**；目录设为 0700、文件为 0600。在 Windows 上这些模式不等于 ACL 隔离，需由管理员限制目录 ACL。异地副本须放受控的加密存储，manifest 的 SHA-256 不能替代访问控制或签名。
+
+可选的 Linux systemd 调度示例（仅写入你自己的运维配置，不随仓库新增 `.sh`；下面假定应用工作目录为 `/opt/researchscout`、独立备份盘已挂载）：
+
+```ini
+# /etc/systemd/system/researchscout-backup.service
+[Unit]
+Description=Stopped-writer three-database backup
+RequiresMountsFor=/mnt/rs-backups
+ConditionPathIsMountPoint=/mnt/rs-backups
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/researchscout
+UMask=0077
+ExecStartPre=/usr/bin/systemctl stop researchscout.service
+ExecStart=/opt/researchscout/.venv/bin/python scripts/backup_sqlite.py --main-db /opt/researchscout/data/scholar.db --context-db /opt/researchscout/data/chat_ctx.db --memory-db /opt/researchscout/data/user_mem.db --model-config /opt/researchscout/data/model_config.json --out /mnt/rs-backups --stopped
+ExecStopPost=/usr/bin/systemctl start researchscout.service
+
+# /etc/systemd/system/researchscout-backup.timer
+[Unit]
+Description=Backup every ten minutes
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+Unit=researchscout-backup.service
+
+[Install]
+WantedBy=timers.target
+```
+
+启用：`sudo systemctl daemon-reload && sudo systemctl enable --now researchscout-backup.timer`。此配置只停止指定服务，独立采集/后台服务也必须加入同一停写边界；否则不能声称跨库一致。任务失败、备份盘未挂载或超过时间预算应报警；至少定期执行下面的硬失败检查，并将非零退出接入现有运维告警。保留最近 24 小时的滚动快照、7 份每日快照及升级前快照；确认异地副本可恢复后再手工/按自托管策略清理，脚本不自动删除旧备份。
+
+```bash
+python - <<'PY'
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+manifests = [p for p in Path('/mnt/rs-backups').glob('*/manifest.json') if not p.parent.name.startswith('.')]
+if not manifests:
+    raise SystemExit('RPO_FAIL: no successful backup')
+started = max(datetime.fromisoformat(json.loads(p.read_text())['started_at']) for p in manifests)
+age = (datetime.now(timezone.utc) - started).total_seconds()
+if not 0 <= age <= 900:
+    raise SystemExit(f'RPO_FAIL: latest snapshot age={age:.0f}s')
+print(f'RPO_OK: latest snapshot age={age:.0f}s')
+PY
+```
+
+恢复演练每周一次、每次升级前另做一次，均先恢复到新目录。以下复用上面的 `BACKUP_DIR`；终端重开后先将其设为某个完整快照的绝对路径。**不要把目录指向生产路径试跑**：
+
+```bash
+RESTORE_DIR="$(mktemp -d)/data"
+STARTED=$(date +%s)
+python scripts/restore_sqlite.py --from-dir "$BACKUP_DIR" --to "$RESTORE_DIR" || exit 1
+# 必须得到 RESTORE_OK，输出六表行数；哈希、缺文件、integrity 或任一表行数不符都会拒绝。
+python scripts/check_demo_snapshot.py  # 仓库发布副本仍无问答缓存；不检查恢复的可写生产库。
+ELAPSED=$(( $(date +%s) - STARTED ))
+test "$ELAPSED" -le 7200 || { echo 'RTO_FAIL: restore drill exceeded 2h'; exit 1; }
+printf 'RESTORE_DIR=%s\nRESTORE_SECONDS=%s\n' "$RESTORE_DIR" "$ELAPSED"
+```
+
+恢复先校验**整包** manifest、SHA-256、SQLite 完整性及全表行数，再到暂存目录恢复并复核主库六表 `people/works/work_authors/edges/people_fts/works_fts`，通过后才发布新目录。截断文件、篡改哈希、缺文件均在目标发布前拒绝；CLI 输出具体失败类别、不输出数据内容。`RESTORE_OK` 只代表存储恢复成功，RTO 的终点还必须包含下面的服务切换与真实请求成功，不能只计复制耗时。
+
+正式切换时保持所有写进程停止，按部署服务的配置将 `ST_DB` 指向 `$RESTORE_DIR/scholar.db`、`ST_MEM_DB` 指向 `$RESTORE_DIR/user_mem.db`，会话库自动从主库旁读取；把恢复的 `model_config.json` 安全安装到应用固定路径 `data/model_config.json`（若 manifest 明确记录无配置，则确保服务固定路径也无旧配置）。检查服务账号对恢复目录有读写权限；Linux 可用 `sudo chown -R researchscout:researchscout "$RESTORE_DIR"`，账号名按实际部署替换。先保留原数据目录，再启动 API 和后台任务；确认 `/health` 与一个已知语料的真实检索成功后计入总耗时，要求总耗时 ≤7200 秒。任何失败都停写、回切原目录，勿在失败的恢复库上继续自动迁移。
+
+只有计划内原位恢复才使用 `python scripts/restore_sqlite.py --from-dir "$BACKUP_DIR" --to /absolute/live-data --force --stopped`。必须先停所有写进程；旧的三个库、配置、WAL/SHM/journal 和旧 manifest 会保存在目标旁 `.restore-previous-*` 私有目录，其他文件保留。此模式是逐文件替换，**不是三库原子事务**：普通替换异常会尝试回滚，但断电/进程被杀需从该目录人工恢复，首选新目录恢复后切路径。恢复的配置固定路径与分散的 `ST_MEM_DB` 仍须按上段处理。
+
+与 `06-OSS-LAUNCH.md §5` 的旧示例差异：本实现三库必需、含模型配置（或显式缺省声明）、记录并验证行数与时间、默认拒绝覆盖，且采用本节条件化的 15 分钟/2 小时目标；旧示例的“缺库跳过、不备份配置、默认每天一次”不能用来验收本轮 P0-8。
+
 ## 已知边界（上线前须知）
 
 1. **单机 SQLite**：单进程 + WAL，适合小规模/内网；几十并发写会排队；
