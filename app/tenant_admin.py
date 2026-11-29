@@ -32,6 +32,13 @@ def create(tid: str, from_demo: bool = False) -> dict:
         conn = open_for_migration(path)
         try:
             ensure_schema(conn)
+            # schema.sql 不含应用运行时自建表（kv 缓存 / 检索经验），新库必须补齐，
+            # 否则第一次 /chat 会在 memory.cache_get 上 500。
+            from app import episodes, memory
+
+            for ddl in list(memory.DDL) + list(episodes.DDL):
+                conn.execute(ddl)
+            conn.commit()
         finally:
             conn.close()
     return info(tid)

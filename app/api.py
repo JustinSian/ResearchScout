@@ -189,7 +189,8 @@ def _resolve_uid(request: Request | None, uid: str) -> str:
             raise HTTPException(status_code=401, detail="用户令牌无效或已过期")
         usage.set_uid(bound)
         return bound
-    if user_auth.enabled():
+    if user_auth.enabled() and (uid or "").strip():
+        # 允许匿名（uid 为空）只读问答；一旦声称 uid，就必须有令牌。
         raise HTTPException(status_code=401, detail="需要 X-User-Token")
     usage.set_uid(uid)
     return uid
@@ -221,8 +222,9 @@ async def audit_middleware(request: Request, call_next):
     if (request.method in ("POST", "PUT", "PATCH", "DELETE")
             and request.url.path.startswith(AUDIT_PATHS)):
         actor = "admin" if _valid_admin_key(request.headers.get("x-api-key")) else "denied"
+        rid = response.headers.get("X-Request-ID") or obs.current_request_id()
         audit_chain.record(request.url.path, actor=actor, status=response.status_code,
-                     request_id=obs.current_request_id())
+                           request_id=rid)
     return response
 
 

@@ -60,6 +60,12 @@ def test_resolve_uid_requires_token_when_enabled(token_env):
     assert api._resolve_uid(_req({"x-user-token": token}), "alice") == "bob"
 
 
+def test_anonymous_uid_allowed_when_enabled(token_env):
+    from app import api
+
+    assert api._resolve_uid(_req(), "") == ""
+
+
 def test_resolve_uid_falls_back_when_disabled(monkeypatch):
     from app import api
 

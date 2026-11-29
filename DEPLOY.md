@@ -63,6 +63,8 @@ export ST_ADMIN_KEY=<独立的管理随机串>
 
 前端首次收到读鉴权 401 时提示输入 **ST_READ_KEY**，只保存 `st_read_key` 并用于 GET/HEAD（流式使用 fetch 携带请求头）。旧 `st_key` 自动删除、不迁移；管理写操作请使用服务端 CLI，页面不再接受管理密钥。只配旧 `ST_API_KEY` 的写调用保持兼容；若同时启用 `ST_READ_AUTH=1`，升级时必须另配读 key。坏管理 token 的状态码从 401 改为 403，客户端需同步更新分支。
 
+配置 `ST_USER_TOKEN_SECRET` 后，**匿名（不带 uid）只读问答仍然允许**，但一旦 `uid` 非空就必须带 `X-User-Token`；这样 demo 不需要 key，也不会允许冒充他人身份读写记忆。
+
 ## 密钥与轮换（P0-9）
 
 `data/model_config.json` **不再保存 api_key**。密钥只从两处读取，优先级：
