@@ -1,17 +1,20 @@
 """运行时模型配置：让用户不重启、不改 .env 就能换模型。
 
-存放位置：`data/model_config.json`（在 `data/*` 的 gitignore 规则内，不会进仓库）。
-优先级：**配置文件 > 环境变量 > 内置默认**。
-安全：`status()` 永远不返回明文 key，只返回是否已配置 + 末四位。
+存放位置：`data/model_config.json`（不包含 api_key；密钥在 `data/secrets.json`，
+见 `app/secrets_store.py`）。
+优先级：**配置文件 > 环境变量 > 内置默认**；密钥例外，环境变量 > secrets 文件。
+安全：`status()` 永远不返回明文 key；配置文件里也不再出现 key。
 
-⚠️ 单机部署说明：key 以明文存在本机 JSON 里（与 .env 同等信任级别）。
-   多人/公网部署请改用密钥管理，或只允许通过环境变量注入。
+⚠️ 本机明文密钥（secrets.json / .env）与生产密钥管理不是同一安全级；
+   多租户或公网部署请改用密钥管理服务。
 """
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+
+from app import secrets_store
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "data" / "model_config.json"
@@ -28,18 +31,39 @@ ENV_MAP = {
 
 
 def load() -> dict:
+    """读配置；若旧文件里还有明文 api_key，迁移到 secrets 文件并从配置中移除。"""
     try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except Exception:
         return {}
-    return {k: data[k] for k in FIELDS if data.get(k) not in (None, "")}
+    if not isinstance(raw, dict):
+        return {}
+    if raw.get("api_key"):
+        # 一次性迁移：绝不把 key 留在 model_config.json 里。
+        try:
+            secrets_store.set(secrets_store.KEY, str(raw.pop("api_key")))
+            CONFIG_PATH.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(CONFIG_PATH, 0o600)
+            except Exception:
+                pass
+        except Exception:
+            raw.pop("api_key", None)
+    return {k: raw[k] for k in FIELDS if k != "api_key" and raw.get(k) not in (None, "")}
 
 
 def validate(patch: dict) -> tuple[bool, str]:
     """校验非空字段；空字符串表示"清除该字段"，不参与校验。"""
     base = str(patch.get("base_url") or "").strip()
-    if base and not base.startswith(("http://", "https://")):
-        return False, "base_url 必须以 http:// 或 https:// 开头"
+    if base:
+        if not base.startswith(("http://", "https://")):
+            return False, "base_url 必须以 http:// 或 https:// 开头"
+        try:
+            from app import netguard
+
+            netguard.check_url(base)
+        except Exception as exc:
+            return False, f"base_url 不安全：{exc}"
     mode = str(patch.get("json_mode") or "").strip()
     if mode and mode not in ("json_object", "text"):
         return False, "json_mode 只能是 json_object 或 text"
@@ -54,19 +78,25 @@ def validate(patch: dict) -> tuple[bool, str]:
 
 
 def save(patch: dict) -> dict:
-    """合并写入配置文件，返回新配置（不含明文 key 的对外视图请用 status()）。"""
+    """合并写入配置；api_key 单独进 secrets 文件，不写进 model_config.json。"""
     ok, why = validate(patch)
     if not ok:
         raise ValueError(why)
+    if "api_key" in patch:
+        key = str(patch.get("api_key") or "").strip()
+        if key:
+            secrets_store.set(secrets_store.KEY, key)
+        else:
+            secrets_store.delete(secrets_store.KEY)
     cur = load()
     for k in FIELDS:
-        if k not in patch:
+        if k == "api_key" or k not in patch:
             continue
         v = patch[k]
         if v in (None, ""):
             cur.pop(k, None)
         else:
-            cur[k] = str(v).strip() if k != "api_key" else str(v).strip()
+            cur[k] = str(v).strip()
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
@@ -77,9 +107,11 @@ def save(patch: dict) -> dict:
 
 
 def apply(cfg: dict | None = None) -> None:
-    """把配置写进当前进程的环境变量（llm 每次调用都重新读 os.environ）。"""
+    """把非密钥配置写进当前进程环境变量（llm 每次调用都重新读）。"""
     cfg = load() if cfg is None else cfg
     for k, env in ENV_MAP.items():
+        if k == "api_key":
+            continue
         if cfg.get(k) not in (None, ""):
             os.environ[env] = str(cfg[k])
 

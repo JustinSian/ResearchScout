@@ -29,6 +29,8 @@ from pathlib import Path
 
 import httpx
 
+from app import secrets_store
+
 DEFAULT_BASE = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
 
@@ -65,7 +67,13 @@ def _pick(name: str, legacy: str | None, default: str) -> str:
 
 
 def api_key() -> str:
-    return _pick("LLM_API_KEY", "DEEPSEEK_API_KEY", "")
+    _ensure_env()
+    return (
+        os.environ.get("LLM_API_KEY")
+        or os.environ.get("DEEPSEEK_API_KEY")
+        or secrets_store.get()
+        or ""
+    ).strip()
 
 
 def configured() -> bool:
@@ -78,6 +86,14 @@ def model() -> str:
 
 def base_url() -> str:
     return _pick("LLM_BASE_URL", "DEEPSEEK_BASE_URL", DEFAULT_BASE).rstrip("/")
+
+
+
+def _safe_base() -> str:
+    """每次请求前复核出站地址（防 DNS rebinding / 配置被改）。"""
+    from app import netguard
+
+    return netguard.check_url(base_url())
 
 
 def json_mode() -> str:
@@ -109,6 +125,10 @@ def chat_json(system: str, user: str, *, timeout: float = 40.0,
     """
     if not configured():
         return {"ok": False, "error": "LLM_API_KEY 未配置", "ms": 0, "usage": {}}
+    try:
+        _safe_base()
+    except Exception as exc:
+        return {"ok": False, "error": f"base_url 不安全: {exc}", "ms": 0, "usage": {}}
     payload = {
         "model": model(),
         "messages": [{"role": "system", "content": system},
@@ -123,8 +143,8 @@ def chat_json(system: str, user: str, *, timeout: float = 40.0,
     t0 = time.perf_counter()
     for attempt in range(retries + 1):
         try:
-            with httpx.Client(timeout=timeout) as client:
-                r = client.post(f"{base_url()}/chat/completions",
+            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                r = client.post(f"{_safe_base()}/chat/completions",
                                 json=payload, headers=headers)
             if r.status_code in (401, 403):
                 return {"ok": False, "error": f"鉴权失败 {r.status_code}",
@@ -187,8 +207,8 @@ def chat_with_tools(messages: list[dict], tools: list[dict], *, timeout: float =
     t0 = time.perf_counter()
     for attempt in range(retries + 1):
         try:
-            with httpx.Client(timeout=timeout) as client:
-                r = client.post(f"{base_url()}/chat/completions",
+            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                r = client.post(f"{_safe_base()}/chat/completions",
                                 json=payload, headers=headers)
             if r.status_code in (401, 403):
                 return {"ok": False, "error": f"鉴权失败 {r.status_code}", "fatal": True,
@@ -228,8 +248,8 @@ def chat_text(messages: list[dict], *, timeout: float = 60.0) -> dict:
     headers = {"Authorization": f"Bearer {api_key()}", "Content-Type": "application/json"}
     t0 = time.perf_counter()
     try:
-        with httpx.Client(timeout=timeout) as client:
-            r = client.post(f"{base_url()}/chat/completions", json=payload, headers=headers)
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            r = client.post(f"{_safe_base()}/chat/completions", json=payload, headers=headers)
         r.raise_for_status()
         body = r.json()
         msg = (body.get("choices") or [{}])[0].get("message") or {}
@@ -266,8 +286,8 @@ def chat_stream(messages: list[dict], *, timeout: float = 120.0,
     parts: list[str] = []
     pt = ct = 0
     try:
-        with httpx.Client(timeout=timeout) as client:
-            with client.stream("POST", f"{base_url()}/chat/completions",
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            with client.stream("POST", f"{_safe_base()}/chat/completions",
                                json=payload, headers=headers) as r:
                 if r.status_code >= 400:
                     r.read()

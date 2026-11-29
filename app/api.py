@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import Lock
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.agent import answer as agent_answer
@@ -26,6 +26,7 @@ from app.labels import label_inst, label_topic
 from app.graph_analytics import (community_of, institution_graph, shortest_path)
 from app.dossiers import dossier as get_dossier, dossiers_summary
 from app import hooks, memory
+from app import obs
 from app import facets as facet_mod
 from app import institutions as inst_mod
 from app import venues as venue_mod
@@ -88,7 +89,7 @@ def _key_matches(supplied: str | None, expected: str) -> bool:
 
 
 # 默认读接口公开；显式打开读鉴权却漏配读 key 时拒绝，避免静默开放。
-_READ_OPEN = {"/", "/health", "/status", "/model/status", "/docs", "/openapi.json", "/redoc"}
+_READ_OPEN = {"/", "/health", "/status", "/model/status", "/metrics", "/docs", "/openapi.json", "/redoc"}
 
 
 @app.middleware("http")
@@ -149,6 +150,17 @@ async def chat_rate_middleware(request: Request, call_next):
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
     return await call_next(request)
+
+
+@app.middleware("http")
+async def observability_middleware(request: Request, call_next):
+    return await obs.middleware(request, call_next)
+
+
+@app.get("/metrics")
+def metrics() -> PlainTextResponse:
+    """Prometheus 文本格式；进程内计数，重启归零。"""
+    return PlainTextResponse(obs.render())
 
 
 def require_key(x_api_key: str | None = Header(default=None)) -> None:
@@ -964,6 +976,7 @@ def _timed_supervise(q: str, sid: str, uid: str = "") -> dict:
         qa_cache.put(q, uid, r)
     except Exception:
         pass
+    obs.record_chat(r)
     return r
 
 

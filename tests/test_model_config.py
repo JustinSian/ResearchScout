@@ -10,7 +10,14 @@ from app import model_config
 
 @pytest.fixture()
 def cfg(tmp_path, monkeypatch):
+    from app import secrets_store
+    from app import llm
+
     monkeypatch.setattr(model_config, "CONFIG_PATH", tmp_path / "model_config.json")
+    monkeypatch.setattr(secrets_store, "SECRETS_PATH", tmp_path / "secrets.json")
+    monkeypatch.setattr(secrets_store, "_cache", None)
+    monkeypatch.setattr(secrets_store, "_cache_mtime", None)
+    monkeypatch.setattr(llm, "_ENV_LOADED", True)
     for k in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "LLM_JSON_MODE",
               "LLM_PRICE_INPUT", "LLM_PRICE_OUTPUT"):
         monkeypatch.delenv(k, raising=False)
@@ -32,7 +39,9 @@ def test_save_load_roundtrip(cfg):
               "api_key": "sk-test-1234"})
     got = cfg.load()
     assert got["model"] == "gpt-4o-mini"
-    assert json.loads(cfg.CONFIG_PATH.read_text(encoding="utf-8"))["api_key"] == "sk-test-1234"
+    raw = json.loads(cfg.CONFIG_PATH.read_text(encoding="utf-8"))
+    assert "api_key" not in raw  # P0-9：密钥不进模型配置文件
+    assert "sk-test-1234" not in cfg.CONFIG_PATH.read_text(encoding="utf-8")
 
 
 def test_empty_value_clears_field(cfg):

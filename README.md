@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml/badge.svg)](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![Test functions](https://img.shields.io/badge/tests-430%20functions-blue.svg)](#测试与评测)
+[![Test functions](https://img.shields.io/badge/tests-443%20functions-blue.svg)](#测试与评测)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [快速开始](#快速开始) · [核心能力](#核心能力) · [架构](#架构) · [评测](#测试与评测) · [API](#api) · [部署](DEPLOY.md)
@@ -50,7 +50,7 @@
 
 | 层 | 选型 | 为什么 |
 |---|---|---|
-| API | **FastAPI** + uvicorn | 69 个端点、SSE 流式、写接口 `X-API-Key`、`/chat` 每-IP 限流 |
+| API | **FastAPI** + uvicorn | 70 个端点、SSE 流式、写接口 `X-API-Key`、`/chat` 每-IP 限流 |
 | Agent | **任意 OpenAI 兼容模型**（默认 DeepSeek；function calling）+ 自研循环 | 工具调用、强制收尾、成本/步数预算；**界面「模型设置」可热切换**，也可改 `LLM_*` 环境变量 |
 | 短期记忆 | SQLite `session_turn` / `session_summary` | 滚动窗口 + LLM 摘要，控制 token |
 | 长期记忆 | SQLite `mem_fact`（时间区间）/ `mem_event` / `mem_policy` | 可回答"以前/现在"，可回滚策略 |
@@ -137,10 +137,10 @@ curl "http://127.0.0.1:8020/chat?q=那这些人里谁被引最高&uid=demo&sid=s
 
 ## 测试与评测
 
-430 个测试函数（pytest 收集 515 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
+443 个测试函数（pytest 收集 528 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
 
 ```bash
-python -m pytest tests -q          # 430 个测试函数（pytest 收集 515 项，含参数化）
+python -m pytest tests -q          # 443 个测试函数（pytest 收集 528 项，含参数化）
 python -m app.eval_agent           # Agent 级：多轮 + 记忆 + 拒答（14 条）
 python -m app.eval_memory          # 记忆五能力（50 条）
 python -m app.rsi --generations 3 --dry-run   # 自我改进（不落库）
@@ -218,11 +218,11 @@ app/
   supervisor.py       路由与仲裁（classic 回退路径）
   agent.py            知识库工具集
   facets.py / search.py / citations.py / cluster.py
-  api.py            FastAPI（69 个端点）
+  api.py            FastAPI（70 个端点）
 web/index.html      单文件前端（10 视图）
 eval/               agent_cases · memory · rsi_dev/heldout/perturbed · answers
 docs/               里程碑设计文档
-tests/              430 个测试函数（pytest 收集 515 项，含参数化）
+tests/              443 个测试函数（pytest 收集 528 项，含参数化）
 ```
 
 ## 设计取舍与局限

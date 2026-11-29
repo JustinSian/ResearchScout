@@ -18,8 +18,9 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `LLM_API_KEY` | 空 | 必填，模型 API key（任意 OpenAI 兼容端点） |
-| `LLM_BASE_URL` | `https://api.deepseek.com` | 端点 |
+| `LLM_API_KEY` | 空 | 模型 API key（任意 OpenAI 兼容端点）；也可放 `data/secrets.json`，支持热轮换 |
+| `LLM_BASE_URL` | `https://api.deepseek.com` | 端点；默认只允许公网地址，内网需显式放行 |
+| `ST_MODEL_HOST_ALLOWLIST` | 空 | 逗号分隔的可信内网模型主机；未列出的私网/回环地址一律拒绝 |
 | `LLM_MODEL` | `deepseek-flash` | 模型名（需支持 function calling） |
 | `LLM_PRICE_INPUT/OUTPUT` | 0.30 / 1.20 | 美元/1M tokens，成本核算用 |
 | `LLM_JSON_MODE` | `json_object` | `text` 供不支持 response_format 的提供商 |
@@ -51,12 +52,35 @@ export ST_ADMIN_KEY=<独立的管理随机串>
 
 前端首次收到读鉴权 401 时提示输入 **ST_READ_KEY**，只保存 `st_read_key` 并用于 GET/HEAD（流式使用 fetch 携带请求头）。旧 `st_key` 自动删除、不迁移；管理写操作请使用服务端 CLI，页面不再接受管理密钥。只配旧 `ST_API_KEY` 的写调用保持兼容；若同时启用 `ST_READ_AUTH=1`，升级时必须另配读 key。坏管理 token 的状态码从 401 改为 403，客户端需同步更新分支。
 
+## 密钥与轮换（P0-9）
+
+`data/model_config.json` **不再保存 api_key**。密钥只从两处读取，优先级：
+
+1. 环境变量 `LLM_API_KEY`（或兼容的 `DEEPSEEK_API_KEY`）；
+2. `data/secrets.json`：`{"llm_api_key": "..."}`，目录 0700 / 文件 0600。
+
+`/model/config` 提交的 key 会写入 secrets 文件；旧版本留下的明文 key 会在首次读取配置时自动迁移并从 JSON 中删除。`/model/status` 只回显 `has_key` 与末四位，任何日志都不打印 key。
+
+**热轮换**：直接替换 `data/secrets.json`，下一个请求即生效（按 mtime 检测），不需要重启；环境变量优先级更高，若同时设置会覆盖文件值。Windows 上 `chmod` 不等于 ACL 隔离，需由管理员限制目录权限。
+
+## 模型端点安全（P0-10）
+
+`base_url` 只允许 `http/https`，且主机解析结果不能落在 loopback / 私网 / link-local / 保留 / 组播地址（含 `169.254.169.254`）。每次请求前都会重新解析并校验，HTTP 客户端 `follow_redirects=False`，避免 DNS rebinding 与 30x 跳转绕过。自建内网端点必须显式加入 `ST_MODEL_HOST_ALLOWLIST`。
+
+## 可观测（P0-5）
+
+- 每个请求生成/透传 `X-Request-ID`，响应头原样返回；
+- 日志为单行 JSON（stderr），含 `request_id / method / path / status / ms`，不记录 Authorization；
+- `GET /metrics` 输出 Prometheus 文本：`researchscout_http_requests_total`、`researchscout_chat_requests_total`、延迟 summary、累计 LLM 成本。
+
+指标是**进程内**计数，重启归零；多 worker 部署需换成 Prometheus 多进程模式或每 worker 单独抓取。
+
 ## 数据
 
 - 仓库自带 `data/snapshot/demo.db`（约 6.9 MB，60 位专家/1200 篇论文的演示子集）；
 - 完整库（约 4.7 万学者/1.1 万论文）需用采集脚本从 OpenAlex 构建（数小时，受 API 限速），
   见 `app/ingest_works.py`、`app/build_dossiers.py`；
-- 任何旧库首次打开会自动迁移到当前 schema（`connect()` 惰性升级）。
+- 任何旧库首次打开只做**基线采纳**（补列/补表/打版本号），不自动升级；版本不匹配时 `connect()` 报错，需显式运行迁移（见下节）。
 
 ## Schema 版本与迁移（P0-7）
 
