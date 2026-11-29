@@ -25,3 +25,129 @@ jobs:
         run: python scripts/check_readme.py
       - name: 语法检查（全部模块可编译）
         run: python -m compileall -q app
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject an uncheckpointed source snapshot before Docker excludes its WAL
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          wal = Path("data/snapshot/demo.db-wal")
+          assert not wal.exists() or wal.stat().st_size == 0, "demo.db has a nonempty WAL; checkpoint it before building"
+          print("source demo WAL absent or empty")
+          PY
+      - name: Build demo image from requirements.txt
+        run: docker build --tag researchscout:demo .
+      - name: Start the documented Compose service
+        run: docker compose up --detach --no-build --wait --wait-timeout 120
+      - name: Health and zero-key classic chat
+        run: |
+          curl --fail --silent --show-error http://127.0.0.1:8020/health
+          code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --header 'Content-Type: application/json' --data '{}' \
+            http://127.0.0.1:8020/model/config)
+          test "$code" = 503
+          curl --fail --silent --show-error --max-time 90 --get \
+            --data-urlencode 'q=推荐几篇关于 jaundice 的论文' --data-urlencode 'uid=demo' --data-urlencode 'sid=s1' \
+            http://127.0.0.1:8020/chat > "$RUNNER_TEMP/demo-chat.json"
+          cat > "$RUNNER_TEMP/assert-demo-chat.py" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              result = json.load(f)
+          assert result.get("engine") == "classic", "classic engine was not used"
+          assert result.get("kb_refused") is False, "chat returned a refusal instead of retrieval"
+          cits = result.get("citations") or []
+          assert cits, "chat returned zero citations instead of retrieval"
+          print(f"classic retrieval: kb_refused=False, citations={len(cits)}")
+          PY
+          python "$RUNNER_TEMP/assert-demo-chat.py" "$RUNNER_TEMP/demo-chat.json"
+      - name: Empty-database negative control must fail the same retrieval assertion
+        run: |
+          docker compose run --rm --no-deps -T \
+            -e ST_DB=/tmp/negative-empty.db -e ST_MEM_DB=/tmp/negative-memory.db \
+            -e ST_AUTO_EXPAND=0 app python - <<'PY' > "$RUNNER_TEMP/empty-chat.json"
+          import contextlib
+          import json
+          import sys
+          from app.api import _timed_supervise
+          from app import memory
+          # Exercise the same application entry point with a fresh, empty DB.
+          # Initialize schema/cache tables so infrastructure errors cannot count as rejection.
+          with contextlib.redirect_stdout(sys.stderr):
+              memory.init()
+              result = _timed_supervise("推荐几篇关于 jaundice 的论文", "negative", "negative")
+          print(json.dumps(result, ensure_ascii=False))
+          PY
+          if python "$RUNNER_TEMP/assert-demo-chat.py" "$RUNNER_TEMP/empty-chat.json" \
+              > "$RUNNER_TEMP/empty-chat-assertion.log" 2>&1; then
+            echo 'Negative control unexpectedly passed retrieval assertion'
+            exit 1
+          fi
+          grep -Fq 'chat returned a refusal instead of retrieval' "$RUNNER_TEMP/empty-chat-assertion.log"
+          echo 'Empty DB rejected by the expected refusal assertion'
+      - name: Demo snapshot must satisfy migrations and schema on a read-only connection
+        run: |
+          docker compose exec -T app python - <<'PY'
+          import sqlite3
+          from app.config import DB_PATH, SCHEMA_PATH
+          from app.db import migrate
+          conn = sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+          try:
+              migrate(conn)
+              conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+              assert conn.execute("SELECT COUNT(*) FROM people").fetchone()[0] == 60
+          finally:
+              conn.close()
+          print("demo schema current: no migration/schema write needed")
+          PY
+      - name: Check runtime files, user and read-only mount
+        run: |
+          docker compose exec -T app python - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path("/app")
+          assert os.geteuid() != 0, "container must run as non-root"
+          assert not list(root.rglob(".env*")), "environment file found in image"
+          assert not list(root.rglob("scholar.db")), "private working database found"
+          assert (root / "data/snapshot/demo.db").is_file(), "demo database missing"
+          assert not os.environ.get("ST_API_KEY"), "demo must not require an API key"
+          print("non-root; no .env or scholar.db; demo.db present; no API key")
+          PY
+          docker inspect "$(docker compose ps --quiet app)" > "$RUNNER_TEMP/demo-container.json"
+          python - "$RUNNER_TEMP/demo-container.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              container = json.load(f)[0]
+          mounts = container["Mounts"]
+          assert len(mounts) == 1, "unexpected host data mount"
+          assert mounts[0]["Destination"] == "/app/data/snapshot/demo.db"
+          assert mounts[0]["RW"] is False, "demo database mount must be read-only"
+          print("only demo.db is mounted, read-only")
+          PY
+      - name: Check image history and application files for key prefixes
+        run: |
+          docker history --no-trunc researchscout:demo > "$RUNNER_TEMP/demo-history.txt"
+          if grep -Eq 'sk-[[:alnum:]_-]{20,}' "$RUNNER_TEMP/demo-history.txt"; then
+            echo 'Unexpected key prefix in image history'
+            exit 1
+          fi
+          docker compose exec -T app sh -c '
+            if grep -rIqE "sk-[[:alnum:]_-]{20,}" /app; then
+              echo "Unexpected key prefix in application files"
+              exit 1
+            else
+              status=$?
+              test "$status" -eq 1
+            fi
+          '
+      - name: Container logs
+        if: always()
+        run: docker compose logs --no-color
+      - name: Stop containers
+        if: always()
+        run: docker compose down --volumes

@@ -1,0 +1,21 @@
+services:
+  app:
+    build: .
+    image: researchscout:demo
+    ports:
+      - "127.0.0.1:8020:8020"
+    environment:
+      ST_DB: /app/data/snapshot/demo.db
+      ST_MEM_DB: /app/state/user_mem.db
+      ST_CHAT_ENGINE: classic
+      ST_RERANK_DIR: /app/no-reranker
+    # Keep this FILE-only mount: context.py/session_memory.py place chat_ctx.db
+    # beside ST_DB. A read-only directory mount would break session writes.
+    # ST_MEM_DB is separate; all auxiliary databases stay in the container layer.
+    volumes:
+      - type: bind
+        source: ./data/snapshot/demo.db
+        target: /app/data/snapshot/demo.db
+        read_only: true
+        bind:
+          create_host_path: false

@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml/badge.svg)](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-403%20passed-brightgreen.svg)](#测试与评测)
+[![Tests](https://img.shields.io/badge/tests-406%20passed-brightgreen.svg)](#测试与评测)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [快速开始](#快速开始) · [核心能力](#核心能力) · [架构](#架构) · [评测](#测试与评测) · [API](#api) · [部署](DEPLOY.md)
@@ -89,6 +89,24 @@
   RSI   变异（synonyms / plan_prompt）→ dev → held-out 闸门 → 晋级 / 回滚
 ```
 
+## Docker 快速开始
+
+需要 Docker Engine/Desktop 与 Compose v2，**无需任何 API key**；镜像包含 60 位学者的演示库。首次构建会安装 `requirements.txt`，耗时取决于下载速度。
+
+```bash
+git clone https://github.com/JustinSian/ResearchScout.git ResearchScout
+docker compose -f ResearchScout/docker-compose.yml up --build -d
+# 浏览器打开 http://localhost:8020
+```
+
+默认使用 `ST_CHAT_ENGINE=classic` 确定性链路，不调用 LLM，也不下载重排模型权重；缺少模型时使用词法匹配，中文与语义检索效果可能较弱。演示库含 1200 篇生物医学论文，可问「推荐几篇关于 jaundice 的论文」获取带引用的回答；语料外的问题可能拒答。
+
+当前 classic 回答仍会带 `degraded="LLM 未配置"` 标签，这是旧代码把主动选择 classic 与缺少模型配置合用一个提示的结果，不表示检索失败；即使配置 key、仍选 classic，也会出现此标签。此演示库尚无向量与 chunks 索引，请保留界面默认 BM25，API 显式使用 `mode=bm25`；选择 dense 或混合（RRF）可能得到空列表，界面目前没有专门提示。
+
+Compose 仅将演示库文件只读挂载到容器，服务只监听本机端口。当前应用尚无完整的 `ST_READONLY` 契约：缓存写入可能被只读库拒绝，会话与记忆等辅助库仍在容器可写层，删除容器后不保留。未配置 `ST_API_KEY` 的管理接口（如 `/model/config`）返回 503；这不代表所有业务写路径均已禁用。此配置用于本地体验。完整 LLM 配置见下方原生 Python 启动方式。
+
+在克隆目录运行 `docker compose logs app` 查看日志，`docker compose down` 停止服务。
+
 ## 快速开始
 
 ```bash
@@ -120,7 +138,7 @@ curl "http://127.0.0.1:8020/chat?q=那这些人里谁被引最高&uid=demo&sid=s
 ## 测试与评测
 
 ```bash
-python -m pytest tests -q          # 403 项测试
+python -m pytest tests -q          # 406 项测试
 python -m app.eval_agent           # Agent 级：多轮 + 记忆 + 拒答（14 条）
 python -m app.eval_memory          # 记忆五能力（50 条）
 python -m app.rsi --generations 3 --dry-run   # 自我改进（不落库）
@@ -200,7 +218,7 @@ app/
 web/index.html      单文件前端（10 视图）
 eval/               agent_cases · memory · rsi_dev/heldout/perturbed · answers
 docs/               里程碑设计文档
-tests/              236 项测试
+tests/              406 项测试
 ```
 
 ## 设计取舍与局限

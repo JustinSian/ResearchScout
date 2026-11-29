@@ -1,0 +1,32 @@
+# Never send credentials or local configuration to the builder.
+.env*
+**/.env*
+.git
+.github
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.coverage
+htmlcov
+tests
+eval
+docs
+logs
+models
+**/*.onnx
+build
+dist
+*.egg-info
+
+# Do not exclude data/ itself: Docker must traverse it to include the demo.
+# Exclude all working data, then reopen only the snapshot directory/file.
+data/*
+!data/snapshot/
+data/snapshot/*
+*.db
+**/*.db
+*.db-*
+**/*.db-*
+!data/snapshot/demo.db

@@ -57,11 +57,9 @@ def main(argv: list[str]) -> int:
 
     checks: list[tuple[str, int, int]] = []   # (描述, README 写的, 实际)
 
-    m = re.search(r"tests-(\d+)%20passed", readme)
-    if m:
+    for m in re.finditer(r"tests-(\d+)%20passed", readme):
         checks.append(("徽章 tests", int(m.group(1)), actual["tests"]))
-    m = re.search(r"(\d+)\s*项测试", readme)
-    if m:
+    for m in re.finditer(r"(\d+)\s*项测试", readme):
         checks.append(("正文 项测试", int(m.group(1)), actual["tests"]))
     for m in re.finditer(r"(\d+)\s*个端点", readme):
         checks.append(("端点", int(m.group(1)), actual["endpoints"]))
