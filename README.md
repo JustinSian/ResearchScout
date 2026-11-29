@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml/badge.svg)](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-406%20passed-brightgreen.svg)](#测试与评测)
+[![Test functions](https://img.shields.io/badge/tests-417%20functions-blue.svg)](#测试与评测)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [快速开始](#快速开始) · [核心能力](#核心能力) · [架构](#架构) · [评测](#测试与评测) · [API](#api) · [部署](DEPLOY.md)
@@ -103,7 +103,7 @@ docker compose -f ResearchScout/docker-compose.yml up --build -d
 
 当前 classic 回答仍会带 `degraded="LLM 未配置"` 标签，这是旧代码把主动选择 classic 与缺少模型配置合用一个提示的结果，不表示检索失败；即使配置 key、仍选 classic，也会出现此标签。此演示库尚无向量与 chunks 索引，请保留界面默认 BM25，API 显式使用 `mode=bm25`；选择 dense 或混合（RRF）可能得到空列表，界面目前没有专门提示。
 
-Compose 仅将演示库文件只读挂载到容器，服务只监听本机端口。当前应用尚无完整的 `ST_READONLY` 契约：缓存写入可能被只读库拒绝，会话与记忆等辅助库仍在容器可写层，删除容器后不保留。未配置 `ST_API_KEY` 的管理接口（如 `/model/config`）返回 503；这不代表所有业务写路径均已禁用。此配置用于本地体验。完整 LLM 配置见下方原生 Python 启动方式。
+Compose 仅将演示库文件只读挂载到容器，服务只监听本机端口。当前应用尚无完整的 `ST_READONLY` 契约：缓存写入可能被只读库拒绝，会话与记忆等辅助库仍在容器可写层，删除容器后不保留。未配置 `ST_ADMIN_KEY` 或兼容别名 `ST_API_KEY` 时，管理接口（如 `/model/config`）返回 503；这不代表聊天等业务写路径均已禁用。此配置用于本地体验。完整 LLM 配置见下方原生 Python 启动方式。
 
 在克隆目录运行 `docker compose logs app` 查看日志，`docker compose down` 停止服务。
 
@@ -137,12 +137,16 @@ curl "http://127.0.0.1:8020/chat?q=那这些人里谁被引最高&uid=demo&sid=s
 
 ## 测试与评测
 
+417 个测试函数（pytest 收集 498 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
+
 ```bash
-python -m pytest tests -q          # 406 项测试
+python -m pytest tests -q          # 417 个测试函数（pytest 收集 498 项，含参数化）
 python -m app.eval_agent           # Agent 级：多轮 + 记忆 + 拒答（14 条）
 python -m app.eval_memory          # 记忆五能力（50 条）
 python -m app.rsi --generations 3 --dry-run   # 自我改进（不落库）
 ```
+
+测试默认使用每进程独立的临时库；显式 `ST_DB` 指向仓库内路径会被拒绝，准备失败也不会回落到演示库。发布前运行 `python scripts/check_demo_snapshot.py`，要求演示库 `kv` 行数为 0；该命令只读检查，不自动清理二进制。检出缓存须经维护者确认后清理发布副本并 checkpoint，再复跑守护。
 
 当前实测（DeepSeek V4.1 Flash）：
 
@@ -218,7 +222,7 @@ app/
 web/index.html      单文件前端（10 视图）
 eval/               agent_cases · memory · rsi_dev/heldout/perturbed · answers
 docs/               里程碑设计文档
-tests/              406 项测试
+tests/              417 个测试函数（pytest 收集 498 项，含参数化）
 ```
 
 ## 设计取舍与局限
@@ -232,8 +236,9 @@ tests/              406 项测试
   选人、"作者自身标签"二次核验挡脏数据；同一主题 24h 只采一次；每次补库结果都会在回答里**公示**
   （补了几人几篇 / 为什么没补）。能力缺口回答率 +22pt 的代价见 m58。
 - **缓存只做精确匹配**：问答缓存带三重失效（语料变化 / 记忆变化 / 24h TTL）；拒答与中止不缓存。
-- **限流与鉴权**：`/chat` 每-IP 令牌桶（默认 10 burst / 30 rpm）；写接口始终需要 `X-API-Key`，
-  读接口可用 `ST_READ_AUTH=1` 一并加锁。
+- **限流与鉴权**：`/chat` 前缀统一共享每-IP令牌桶（默认 10 burst / 30 rpm，含流式接口）；管理写接口仅接受 `ST_ADMIN_KEY`（旧 `ST_API_KEY` 是兼容别名，错误 key 返回 403、未配返回 503）。读接口默认开放；设置 `ST_READ_AUTH=1` 时另配 `ST_READ_KEY`。浏览器仅保存读 key，管理写操作改用服务端 CLI；升级会删除旧共享 `st_key`，需要重新输入读 key。详见 [部署说明](DEPLOY.md)。
+- **管理 UI 的取舍**：我们故意不给 admin 写 UI，原因是同时维护 CLI 与浏览器两条管理路径的实现和测试成本；UI 没有按钮 ≠ 服务端没有能力，API 仍可通过服务端管理密钥调用。以后若恢复管理 UI，须只在会话内存持有 admin key，刷新或退出即清空，绝不写入 localStorage、sessionStorage 或其他持久化，并补独立的浏览器写请求边界测试。
+- **限流淘汰契约**：以有界内存换精度；超过 10,000 个不同 IP 时淘汰最旧条目，被淘汰者再次访问会获得满桶，因此高基数场景限额会退化，不能视为全局配额系统。
 - 已知局限：库内引用链回率 5.3%；评测集偏小（Agent 14 / 硬 30 / 记忆 50）；
   单轮 p50 约 5–8s（首个可见答案约 4.6s，缓存命中 0s），单次成本约 $0.002；
   单机 SQLite、无登录/配额体系；中文复合主题依赖映射表（"建筑材料"这类已修，仍非全覆盖）。

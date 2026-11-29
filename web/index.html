@@ -356,7 +356,7 @@ window.addEventListener('error', function (e) {
   <!-- 复核 -->
   <section class="view" id="v-review">
     <div class="row">
-      <input type="text" id="key" placeholder="X-API-Key（写操作需要，仅存本地）">
+      <input type="text" id="key" placeholder="管理写操作请使用服务端 CLI" disabled>
       <button class="ghost" id="rload">刷新队列</button>
     </div>
     <p class="hint">队列按"是否够格(作品≥2)"优先排序。</p>
@@ -379,11 +379,10 @@ window.addEventListener('error', function (e) {
     </div>
     <div class="row">
       <button id="mtest">测试连接</button>
-      <button id="msave" class="ghost">保存配置</button>
+      <button id="msave_model" class="ghost">保存配置</button>
       <span class="hint" id="mstat">加载中…</span>
     </div>
-    <p class="hint">写操作需要 X-API-Key（服务端 <code>ST_API_KEY</code>）：
-      <input id="mkeyauth" type="password" placeholder="X-API-Key" style="max-width:260px"></p>
+    <p class="hint">管理写操作仅限服务端 CLI（<code>ST_ADMIN_KEY</code> 不输入浏览器）。</p>
     <pre id="mout" class="hint" style="white-space:pre-wrap;margin-top:10px"></pre>
   </section>
 </main>
@@ -415,12 +414,16 @@ function toast(msg, ms = 4200){
 // 读鉴权 + 统一错误：fetch 包装
 (function(){
   const orig = window.fetch;
+  localStorage.removeItem('st_key'); // 旧共享管理密钥直接删除，不迁移为读密钥。
   let lastErrAt = 0;
   window.fetch = async function(input, init){
     init = init || {};
-    const key = localStorage.getItem('st_key');
+    const method = (init.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const read = method === 'GET' || method === 'HEAD';
+    const key = localStorage.getItem('st_read_key');
     const headers = new Headers(init.headers || {});
-    if (key) headers.set('X-API-Key', key);
+    if (read && key) headers.set('X-API-Key', key);
+    if (!read && headers.get('X-API-Key') === key) headers.delete('X-API-Key');
     init.headers = headers;
     let r;
     try {
@@ -430,10 +433,10 @@ function toast(msg, ms = 4200){
       if (now - lastErrAt > 3000) { lastErrAt = now; toast('无法连接后端服务：请确认已启动（见 DEPLOY.md）'); }
       throw e;
     }
-    if (r.status === 401) {
-      const k = prompt('该站点开启了读鉴权，请输入 X-API-Key（服务端 ST_API_KEY）：','');
+    if (r.status === 401 && read) {
+      const k = prompt('该站点开启了读鉴权，请输入读 key（服务端 ST_READ_KEY）：','');
       if (k) {
-        localStorage.setItem('st_key', k);
+        localStorage.setItem('st_read_key', k);
         headers.set('X-API-Key', k);
         init.headers = headers;
         return orig(input, init);
@@ -445,6 +448,45 @@ function toast(msg, ms = 4200){
     return r;
   };
 })();
+function adminOnly(){
+  const command = 'curl -X POST -H "X-API-Key: $ST_ADMIN_KEY" -H "Content-Type: application/json" -d \'{"model":"your-model"}\' http://localhost:8020/model/config';
+  toast('管理写操作请用服务端 CLI；可复制命令：' + command, 30000);
+}
+
+// Native EventSource cannot send read-key headers; use fetch for authenticated SSE.
+function readEventStream(url){
+  const controller = new AbortController(), handlers = new Map();
+  const stream = {
+    onerror: null,
+    addEventListener(type, handler){ handlers.set(type, handler); },
+    close(){ controller.abort(); }
+  };
+  (async ()=>{
+    try {
+      const response = await fetch(url, {signal: controller.signal});
+      if (!response.ok) throw new Error('SSE HTTP ' + response.status);
+      const reader = response.body.getReader(), decoder = new TextDecoder();
+      let buffer = '';
+      while (!controller.signal.aborted) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, {stream:true}).replace(/\r\n/g, '\n');
+        let boundary;
+        while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 2);
+          const lines = frame.split('\n');
+          const type = (lines.find(line=>line.startsWith('event:')) || 'event: message').slice(6).trim();
+          const data = lines.filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trimStart()).join('\n');
+          const handler = handlers.get(type);
+          if (handler) handler({data});
+        }
+      }
+    } catch(error) {
+      if (!controller.signal.aborted && stream.onerror) stream.onerror(error);
+    }
+  })();
+  return stream;
+}
 window.addEventListener('unhandledrejection', e => {
   const r = e && e.reason;
   const msg = (r && (r.message || r)) ? String(r.message || r) : '发生未处理的错误';
@@ -644,18 +686,7 @@ async function loadMemory(){
 }
 
 $('#mload').onclick = loadMemory;
-$('#msave').onclick = async () => {
-  const uid = memUid();
-  const key = prompt('key（topic/field/constraint/preference/org）', 'topic');
-  if(!key) return;
-  const value = prompt('value（例如：帕金森）');
-  if(!value) return;
-  const r = await fetch('/memory/fact', {method:'POST',
-    headers:{'Content-Type':'application/json','X-API-Key': prompt('X-API-Key（服务端 ST_API_KEY）','')||''},
-    body: JSON.stringify({uid, key, value})});
-  alert(r.ok ? '已写入' : '写入失败：'+r.status);
-  loadMemory();
-};
+$('#msave').onclick = adminOnly;
 
 // 统一视图切换：论文详情不在导航里，也走同一个函数
 function showView(v, navBtn){
@@ -1426,7 +1457,7 @@ async function askChat(){
   box.innerHTML = `<div class="think" style="color:#8fa6c0;font-size:12.5px;white-space:pre-wrap;margin-bottom:6px">思考中…</div><div class="ans" style="white-space:pre-wrap"></div>`;
   $('#chatlog').appendChild(box);
   const think = box.querySelector('.think'), ans = box.querySelector('.ans');
-  const es = new EventSource('/chat/stream?q='+encodeURIComponent(q)+'&sid='+encodeURIComponent(stSid));
+  const es = readEventStream('/chat/stream?q='+encodeURIComponent(q)+'&sid='+encodeURIComponent(stSid));
   G.curES = es;
   $('#cstop').style.display = '';
   let buf='', plan=[], refused=false, thinks=[], first=true;
@@ -1540,17 +1571,7 @@ async function askChat(){
         fbbar.innerHTML = `<span style="color:#5f7b96;font-size:11.5px">这条回答有用吗？</span>
           <button class="ghost" data-fb="up" style="padding:2px 8px;font-size:11.5px">👍</button>
           <button class="ghost" data-fb="down" style="padding:2px 8px;font-size:11.5px">👎</button>`;
-        fbbar.querySelectorAll('button[data-fb]').forEach(b=>{
-          b.onclick = async ()=>{
-            try {
-              await fetch('/feedback?q=' + encodeURIComponent(q)
-                + '&rating=' + b.dataset.fb
-                + '&sid=' + encodeURIComponent(stSid)
-                + '&engine=' + encodeURIComponent((meta && meta.engine) || ''));
-              fbbar.innerHTML = '<span style="color:#5f7b96;font-size:11.5px">已反馈，谢谢！</span>';
-            } catch(_) {}
-          };
-        });
+        fbbar.querySelectorAll('button[data-fb]').forEach(b=>{ b.onclick = adminOnly; });
         ans.appendChild(fbbar);
       }
     };
@@ -1564,23 +1585,8 @@ async function askChat(){
   $('#chatlog').scrollTop = $('#chatlog').scrollHeight;
 }
 
-// 补录中文名（写操作需要 X-API-Key，存在本地）
-async function setZhName(pid){
-  const zh = prompt('输入这位专家的中文名（例如：钟南山）');
-  if (!zh || !zh.trim()) return;
-  const key = localStorage.getItem('st_key') || prompt('需要 X-API-Key 才能写入');
-  if (!key) return;
-  localStorage.setItem('st_key', key);
-  const r = await fetch('/people/'+pid+'/name-zh?name_zh='+encodeURIComponent(zh.trim()),
-    {method:'POST', headers:{'X-API-Key': key}});
-  if (r.ok){
-    const d = await r.json();
-    alert('已保存：' + d.name + ' → ' + d.name_zh);
-    loadPerson();
-  } else {
-    alert('保存失败：' + (await r.text()).slice(0,120));
-  }
-}
+// 补录中文名属于管理写操作；浏览器不持有管理密钥。
+async function setZhName(pid){ adminOnly(); }
 
 // ---------- 尽调 Agent ----------
 function mdToHtml(md){
@@ -1612,19 +1618,7 @@ function mdToHtml(md){
   if (inTable) flushTable();
   return html;
 }
-async function runTask(){
-  const q0 = $('#tq').value.trim(); if(!q0) return;
-  const q = $('#tcmp').checked && $('#tq2').value.trim()
-    ? `比较${q0}和${$('#tq2').value.trim()}近五年的研究方向差异`
-    : q0;
-  $('#tsteps').innerHTML = '<p class="muted">规划并执行中…（约 1~3 秒）</p>';
-  $('#treport').style.display='none'; $('#tmeta').innerHTML=''; $('#tlinks').innerHTML='';
-  try{
-    const d = await (await fetch('/task?q='+encodeURIComponent(q), {method:'POST'})).json();
-    if (d.detail){ $('#tsteps').innerHTML = `<p class="err">${esc(d.detail)}</p>`; return; }
-    renderTask(d);
-  }catch(e){ $('#tsteps').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
-}
+async function runTask(){ adminOnly(); }
 
 function renderTask(d){
     const total = (d.steps||[]).reduce((a,s)=>a+(s.ms||0),0);
@@ -1705,8 +1699,7 @@ $('#tq').addEventListener('keydown', e => { if(e.key==='Enter') runTask(); });
 
 // ---------- 复核 ----------
 $('#rload').onclick = loadReview;
-$('#key').value = localStorage.getItem('st_key')||'';
-$('#key').onchange = ()=> localStorage.setItem('st_key', $('#key').value.trim());
+$('#key').disabled = true;
 async function loadReview(){
   $('#rlist').innerHTML='<p class="muted">加载中…</p>';
   try{
@@ -1721,14 +1714,7 @@ async function loadReview(){
       </tbody></table>`;
   }catch(e){ $('#rlist').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
-async function decide(pid, decision){
-  const key = $('#key').value.trim();
-  if(!key){ alert('请先填 X-API-Key（写操作需要）'); return; }
-  const r = await fetch(`/review/decide?pid=${pid}&decision=${decision}&note=ui`,
-    {method:'POST', headers:{'X-API-Key':key}});
-  if (r.ok) loadReview();
-  else { const d = await r.json().catch(()=>({detail:r.status})); alert('失败：'+(d.detail||r.status)); }
-}
+async function decide(pid, decision){ adminOnly(); }
 // ---------- 模型设置 ----------
 async function loadModelSettings(){
   try{
@@ -1737,46 +1723,12 @@ async function loadModelSettings(){
     $('#mmodel').value = d.model || '';
     $('#mjson').value = d.json_mode || 'json_object';
     $('#mkey').placeholder = d.has_key ? ('API Key（已配置 '+d.key_hint+'，留空=保持）') : 'API Key（必填）';
-    $('#mkeyauth').value = localStorage.getItem('st_key') || '';
     $('#mstat').textContent = `当前：${d.model} @ ${d.base_url} · ${d.has_key?'已配 key':'未配 key'} · 来源 ${d.source}`;
   }catch(e){ $('#mstat').textContent = '读取失败：'+e.message; }
 }
-function modelPayload(){
-  const p = {base_url: $('#mbase').value.trim(), model: $('#mmodel').value.trim(),
-             json_mode: $('#mjson').value};
-  const k = $('#mkey').value.trim();
-  if (k) p.api_key = k;
-  return p;
-}
-$('#mtest').onclick = async () => {
-  const out = $('#mout'); out.textContent = '测试中…';
-  const key = $('#mkeyauth').value.trim();
-  if (!key) { out.textContent = '请先填 X-API-Key'; return; }
-  localStorage.setItem('st_key', key);
-  try{
-    const r = await fetch('/model/test', {method:'POST',
-      headers:{'Content-Type':'application/json','X-API-Key':key},
-      body: JSON.stringify(modelPayload())});
-    const d = await r.json();
-    out.textContent = JSON.stringify(d, null, 2);
-  }catch(e){ out.textContent = '测试失败：'+e.message; }
-};
-$('#msave').onclick = async () => {
-  const out = $('#mout'); out.textContent = '保存中…';
-  const key = $('#mkeyauth').value.trim();
-  if (!key) { out.textContent = '请先填 X-API-Key'; return; }
-  localStorage.setItem('st_key', key);
-  try{
-    const r = await fetch('/model/config', {method:'POST',
-      headers:{'Content-Type':'application/json','X-API-Key':key},
-      body: JSON.stringify(modelPayload())});
-    const d = await r.json();
-    if (!r.ok) { out.textContent = '保存失败：'+(d.detail||r.status); return; }
-    out.textContent = '已保存并生效：' + JSON.stringify(d.status, null, 2);
-    $('#mkey').value = '';
-    loadModelSettings();
-  }catch(e){ out.textContent = '保存失败：'+e.message; }
-};
+$('#mtest').onclick = adminOnly;
+$('#msave_model').onclick = adminOnly;
+['mbase','mmodel','mjson','mkey'].forEach(id => { $('#'+id).disabled = true; });
 </script>
 </body>
 </html>

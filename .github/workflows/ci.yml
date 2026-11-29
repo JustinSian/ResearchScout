@@ -13,13 +13,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: 安装依赖（不含重排模型；重排缺失时测试走词法兜底，验证"无硬依赖"）
         run: |
           python -m pip install --upgrade pip
           pip install fastapi==0.104.1 langgraph==1.2.18 numpy==1.26.4 httpx==0.28.1 pytest==7.4.0
-      - name: 单元测试（对演示快照库跑，含 DB 依赖用例）
-        env:
-          ST_DB: data/snapshot/demo.db
+      - name: 单元测试（每进程临时副本，拒绝仓库内 ST_DB）
         run: python -m pytest tests -q
       - name: README 与代码一致（数字/章节/文件）
         run: python scripts/check_readme.py
@@ -31,6 +32,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Release snapshot contains no runtime QA cache
+        run: python scripts/check_demo_snapshot.py
       - name: Reject an uncheckpointed source snapshot before Docker excludes its WAL
         run: |
           python - <<'PY'

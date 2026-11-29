@@ -25,7 +25,9 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 | `LLM_JSON_MODE` | `json_object` | `text` 供不支持 response_format 的提供商 |
 | `ST_DB` | `data/scholar.db` | 主库路径；演示用 `data/snapshot/demo.db` |
 | `ST_RERANK_DIR` | 见代码 | 交叉编码器目录（可选，缺失时退回词法） |
-| `ST_API_KEY` | 空 | 写接口 + 读鉴权（见下）的 key |
+| `ST_READ_KEY` | 空 | 只读 key，可交给浏览器；与 `ST_READ_AUTH=1` 配合 |
+| `ST_ADMIN_KEY` | 空 | 管理写操作 key，仅服务端/CLI 使用，不能交给浏览器 |
+| `ST_API_KEY` | 空 | 旧 admin 兼容别名；配置 `ST_ADMIN_KEY` 后不再接受旧值 |
 | `ST_READ_AUTH` | `0` | `1` = 读接口也要 `X-API-Key` |
 | `ST_CHAT_BURST` / `ST_CHAT_RPM` | 10 / 30 | `/chat` 每-IP 令牌桶限流 |
 | `ST_OPENALEX_KEY` | 空 | 库自动扩充用（可选） |
@@ -35,18 +37,19 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 
 | 操作 | 鉴权 |
 |---|---|
-| 读接口 | 默认公开；`ST_READ_AUTH=1` 时要求 `X-API-Key: ST_API_KEY` |
-| 写接口（复核发布、库扩充、模型配置） | 始终要求 `X-API-Key: ST_API_KEY` |
-| `/chat`（烧 LLM 钱） | 每-IP 限流（`ST_CHAT_BURST`/`ST_CHAT_RPM`），429 |
+| 读接口 | 默认公开；`ST_READ_AUTH=1` 时要求 `X-API-Key: ST_READ_KEY`（服务端 admin 也可读）；漏配读 key 则 503 |
+| 管理写接口（含 `/task`、`/feedback`） | 只接受 `ST_ADMIN_KEY` 或旧别名；未配 503，错误或缺失 403 |
+| `/chat` 前缀（含流式与欢迎接口） | 共享每-IP限流桶（`ST_CHAT_BURST`/`ST_CHAT_RPM`），超额 429；聊天保持零 key demo 可用 |
 
 **公网模式**（推荐）：
 
 ```bash
 export ST_READ_AUTH=1
-export ST_API_KEY=<强随机串>
+export ST_READ_KEY=<独立的只读随机串>
+export ST_ADMIN_KEY=<独立的管理随机串>
 ```
 
-前端首次访问会提示输入 key（存 localStorage，之后自动带）。
+前端首次收到读鉴权 401 时提示输入 **ST_READ_KEY**，只保存 `st_read_key` 并用于 GET/HEAD（流式使用 fetch 携带请求头）。旧 `st_key` 自动删除、不迁移；管理写操作请使用服务端 CLI，页面不再接受管理密钥。只配旧 `ST_API_KEY` 的写调用保持兼容；若同时启用 `ST_READ_AUTH=1`，升级时必须另配读 key。坏管理 token 的状态码从 401 改为 403，客户端需同步更新分支。
 
 ## 数据
 

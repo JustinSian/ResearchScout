@@ -590,6 +590,8 @@ docker compose exec -T app python -c "import os,pathlib; r=pathlib.Path('/opt/re
 
 ## 4. 读写 key 分离与默认禁写
 
+W2a 有意不提供 admin 写 UI：这是减少 CLI 与浏览器双路径实现、测试成本的产品取舍，UI 缺少管理按钮不代表服务端 API 不存在。若恢复，admin key 只允许保存在会话内存，刷新/退出即清空，绝不落盘（含 localStorage/sessionStorage），并补浏览器管理写请求的独立边界测试；不能借恢复 UI 再引入旧共享持久化 key。
+
 | 改哪里 | 加什么 | 怎么验证 | 人日 | 风险 |
 |---|---|---|---|---|
 | `app/api.py:43/83-94/121-126`；`web/index.html:421-437`；新增 `tests/test_demo_auth.py` | 公开读、demo禁写；自建可写模式单独启用admin key；前端移除写key存储与统一注入 | `python -m pytest tests/test_demo_auth.py -q`；无key的容器冒烟仍通过 | 0.8 | 只拦POST会漏掉GET聊天的内部写入；必须与第1节的只读/LRU分支一起落地。 |

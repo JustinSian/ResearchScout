@@ -22,7 +22,7 @@ def _run(path, key, env):
     import os
     import app.api as api
     monkey = pytest.MonkeyPatch()
-    monkey.setenv("ST_API_KEY", env.get("key", "secret"))
+    monkey.setenv("ST_READ_KEY", env.get("key", "secret"))
     monkey.setenv("ST_READ_AUTH", env.get("auth", "1"))
     try:
         return asyncio.run(read_auth_middleware(_Req(path, key), _ok))

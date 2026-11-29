@@ -9,9 +9,12 @@
 from __future__ import annotations
 
 import json
+import hmac
 import os
 import time
+from collections import OrderedDict
 from pathlib import Path
+from threading import Lock
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -40,7 +43,6 @@ from app.search import (build_high_expr, count_work_hits, graph_neighbors, parse
                         person_profile, search_dense, search_hybrid,
                         search_people, search_works)
 
-API_KEY = os.environ.get("ST_API_KEY", "")
 _DOCS = os.environ.get("ST_DOCS_ENABLED", "0") == "1"
 
 app = FastAPI(
@@ -75,55 +77,87 @@ def index():
     return FileResponse(str(f), headers={"Cache-Control": "no-store"})
 
 
-# 可选读鉴权：ST_READ_AUTH=1 且配置了 ST_API_KEY 时，读接口也要求 X-API-Key。
-# 默认关闭（演示站读接口公开）；公网部署建议开启，防数据被爬、写 key 被试探。
+# 读 key 可交给浏览器；admin/旧 ST_API_KEY 仅用于受保护的管理操作。
+def _admin_key() -> str:
+    return os.environ.get("ST_ADMIN_KEY") or os.environ.get("ST_API_KEY", "")
+
+
+def _key_matches(supplied: str | None, expected: str) -> bool:
+    return bool(supplied and expected) and hmac.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+# 默认读接口公开；显式打开读鉴权却漏配读 key 时拒绝，避免静默开放。
 _READ_OPEN = {"/", "/health", "/status", "/model/status", "/docs", "/openapi.json", "/redoc"}
 
 
 @app.middleware("http")
 async def read_auth_middleware(request: Request, call_next):
-    key = (os.environ.get("ST_API_KEY") or "").strip()
-    require = os.environ.get("ST_READ_AUTH") == "1" and bool(key)
+    key = os.environ.get("ST_READ_KEY", "")
+    require = os.environ.get("ST_READ_AUTH") == "1"
     path = request.url.path
     is_open = (path in _READ_OPEN or path.startswith("/ui")
                or path.startswith("/static"))
-    if require and not is_open:
-        if (request.headers.get("x-api-key") or "") != key:
+    # 管理写操作由 require_key 单独鉴权，不能叠加一把读 key。
+    is_read = getattr(request, "method", "GET") in {"GET", "HEAD"} or path == "/chat"
+    if require and not is_open and is_read:
+        if not key:
+            return JSONResponse(status_code=503, content={"detail": "读鉴权已开启但未配置 ST_READ_KEY"})
+        supplied = request.headers.get("x-api-key")
+        if not (_key_matches(supplied, key) or _key_matches(supplied, _admin_key())):
             return JSONResponse(status_code=401,
                                 content={"detail": "需要 X-API-Key（服务端已开启读鉴权）"})
     return await call_next(request)
 
 # 每-IP 令牌桶：保护 /chat 的 LLM 账单不被刷爆（单进程，适合单机/小规模部署）。
-_RATE: dict[str, tuple[float, float]] = {}
+_RATE: OrderedDict[str, tuple[float, float]] = OrderedDict()
+_RATE_MAX = 10_000
+_RATE_LOCK = Lock()
 
 
 def _chat_allow(ip: str) -> bool:
     cap = float(os.environ.get("ST_CHAT_BURST", "10"))
     rpm = float(os.environ.get("ST_CHAT_RPM", "30"))
     now = time.monotonic()
-    tok, last = _RATE.get(ip, (cap, now))
-    tok = min(cap, tok + (now - last) * (rpm / 60.0))
-    if tok < 1.0:
-        _RATE[ip] = (tok, now)
-        return False
-    _RATE[ip] = (tok - 1.0, now)
-    if len(_RATE) > 10_000:      # 防内存膨胀：清掉陈旧条目
-        _RATE.clear()
-    return True
+    with _RATE_LOCK:
+        tok, last = _RATE.get(ip, (cap, now))
+        tok = min(cap, tok + (now - last) * (rpm / 60.0))
+        allowed = tok >= 1.0
+        _RATE[ip] = (tok - 1.0 if allowed else tok, now)
+        _RATE.move_to_end(ip)
+        if len(_RATE) > _RATE_MAX:
+            _RATE.popitem(last=False)
+        return allowed
 
 
 def _chat_gate(request: Request | None) -> None:
+    state = getattr(request, "state", None)
+    if state is not None and getattr(state, "chat_rate_checked", False):
+        return
     ip = (request.client.host if request and request.client else "unknown") or "unknown"
     if not _chat_allow(ip):
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+    if state is not None:
+        state.chat_rate_checked = True
+
+
+@app.middleware("http")
+async def chat_rate_middleware(request: Request, call_next):
+    if request.url.path.startswith("/chat"):
+        try:
+            _chat_gate(request)
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    return await call_next(request)
 
 
 def require_key(x_api_key: str | None = Header(default=None)) -> None:
-    """写接口鉴权。没配置 ST_API_KEY 时**拒绝**（fail-closed），不是放行。"""
-    if not API_KEY:
-        raise HTTPException(status_code=503, detail="服务未配置 ST_API_KEY，写操作已禁用")
-    if not x_api_key or x_api_key != API_KEY:
-        raise HTTPException(status_code=401, detail="X-API-Key 缺失或错误")
+    """管理写接口只认 admin；旧 ST_API_KEY 是兼容别名，每次调用重读以支持轮换。"""
+    expected = _admin_key()
+    if not expected:
+        raise HTTPException(status_code=503, detail="服务未配置 ST_ADMIN_KEY，管理写操作已禁用")
+    if not _key_matches(x_api_key, expected):
+        raise HTTPException(status_code=403, detail="管理密钥缺失或错误")
 
 
 @app.get("/health")
@@ -140,8 +174,7 @@ def status() -> dict:
         "llm": {"configured": llm.configured(), "model": llm.model(),
                 "base_url": llm.base_url()},
         "rerank": {"available": rerank_available()},
-        "read_auth": (os.environ.get("ST_READ_AUTH") == "1"
-                      and bool((os.environ.get("ST_API_KEY") or "").strip())),
+        "read_auth": os.environ.get("ST_READ_AUTH") == "1",
         "data": {"demo_db": (WEB_DIR.parent / "data" / "snapshot" / "demo.db").exists()},
     }
     try:
@@ -560,7 +593,8 @@ def experts(sort: str = Query("cites", pattern="^(cites|works|collab|recent|impa
 
 @app.post("/task")
 def task_run(q: str = Query(..., description="自然语言目标，如：比较钟南山和李兰娟近五年的研究方向差异"),
-             refresh: bool = Query(False, description="忽略记忆缓存，强制重算")) -> dict:
+             refresh: bool = Query(False, description="忽略记忆缓存，强制重算"),
+             _: None = Depends(require_key)) -> dict:
     """多步任务：规划 → 逐步执行 → 产物落虚拟文件系统 → 返回报告与 trace。"""
     try:
         out = run_task(q, refresh=refresh)
@@ -938,8 +972,8 @@ def post_feedback(q: str = Query(..., description="原始问题"),
                   rating: str = Query(..., description="up / down"),
                   note: str = Query("", description="可选：为什么"),
                   uid: str = Query(""), sid: str = Query(""),
-                  engine: str = Query("")) -> dict:
-    """用户对答案的 👍/👎。普通用户操作，不要求 key（只收 up/down、限长）。"""
+                  engine: str = Query(""), _: None = Depends(require_key)) -> dict:
+    """用户对答案的 👍/👎；管理写鉴权防止匿名写库。"""
     if rating not in ("up", "down"):
         raise HTTPException(status_code=400, detail="rating 只能是 up / down")
     import time as _t
@@ -1020,6 +1054,7 @@ async def chat_stream(q: str = Query(...), sid: str = Query(""),
     没有 LLM，但流式的**形状和行为**与模型一致：先讲思路，再逐步吐字。
     叙述由 app/narrate.py 模板生成，每条都绑定真实工具结果，不编造。
     """
+    _chat_gate(request)
     import asyncio
     import json as _json
 
