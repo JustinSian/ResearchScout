@@ -14,11 +14,13 @@ from app.migrations import (
     ensure_schema,
     set_user_version,
 )
+from app import tenant
 
 
 def connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+    path = tenant.current_db_path(DB_PATH)  # P1-1：租户上下文优先
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     # P0-7：连接只做兼容性检查，不自动迁移。空库建基线；旧库一次性采纳版本号；
@@ -84,7 +86,8 @@ def stats(conn: sqlite3.Connection) -> dict:
         "edges": one("SELECT COUNT(*) FROM edges"),
         "candidates": one("SELECT COUNT(*) FROM candidates"),
         "review_pending": one("SELECT COUNT(*) FROM review_queue WHERE decision IS NULL"),
-        "db_mb": round(DB_PATH.stat().st_size / 1e6, 1) if DB_PATH.exists() else 0,
+        "db_mb": round(tenant.current_db_path(DB_PATH).stat().st_size / 1e6, 1)
+        if tenant.current_db_path(DB_PATH).exists() else 0,
     }
 
 

@@ -26,10 +26,19 @@
 - **P0-3**：是 invite-only 的 HMAC 令牌，不是完整账号体系；未配置 `ST_USER_TOKEN_SECRET` 时保持旧的单机行为，公网部署必须配置。
 - **P0-5**：stdlib JSON 日志 + 进程内指标，未引入 Prometheus client；多 worker 需换多进程模式。
 
+## P1-1 多租户（基础版已完成）
+
+- `app/tenant.py`：库-per-tenant，`ST_TENANT_DIR`，请求级 ContextVar；
+- `db.connect()` 与 `chat_ctx.db` / `user_mem.db` 全部跟随租户目录；
+- 令牌可绑定租户（`POST /auth/token?...&tenant_id=`），头与令牌不一致 403；
+- `scripts/tenant.py create|list`。
+
+**边界**：未配令牌时 `X-Tenant-ID` 只是自声明，不能作为安全边界；没有租户管理 API/UI、按租户配额、跨租户统计。
+
 ## 剩余（GA/P1）
 
-- P1-1 多租户（库-per-tenant + 路由）
 - P1-2 配额/预算闸门与模型→价格映射
+- 租户管理 API/UI、按租户配额与跨租户统计
 - 审计不可否认性（P1-7）、ORCID 硬化、抽象再分发授权（法务）
 - 现有 `eval/lung_cancer.jsonl` 的基线切换提交
 

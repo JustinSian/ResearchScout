@@ -15,15 +15,22 @@ import sqlite3
 import time
 
 from app.config import DB_PATH
+from app import tenant
 
 # 会话状态单独放一个小库：主库有后台任务在写（补国家等），
 # 共用会撞 "database is locked"（SSE 里真实踩到过）
 CTX_DB = DB_PATH.parent / "chat_ctx.db"
 
 
+def _ctx_path():
+    tid = tenant.get_current()
+    return tenant.db_path(tid).parent / "chat_ctx.db" if tid else CTX_DB
+
+
 def connect() -> sqlite3.Connection:
-    CTX_DB.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(CTX_DB), timeout=10.0)
+    path = _ctx_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=8000")

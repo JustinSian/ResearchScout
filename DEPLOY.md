@@ -32,6 +32,7 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 | `ST_READ_AUTH` | `0` | `1` = 读接口也要 `X-API-Key` |
 | `ST_USER_TOKEN_SECRET` | 空 | 用户令牌签名密钥；配置后 `uid` 只能来自 `X-User-Token` |
 | `ST_TRUST_PROXY` | `0` | `1` = 信任 `X-Forwarded-For`（仅当反代已清洗该头） |
+| `ST_TENANT_DIR` | `data/tenants` | 多租户库根目录；每个租户一个子目录 |
 | `ST_CHAT_BURST` / `ST_CHAT_RPM` | 10 / 30 | `/chat` 每-IP 令牌桶限流 |
 | `ST_OPENALEX_KEY` | 空 | 库自动扩充用（可选） |
 | `ANYSEARCH_API_KEY` | 空 | 联网检索用（可选） |
@@ -45,6 +46,7 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 | `/chat` 前缀（含流式与欢迎接口） | 共享限流桶（`ST_CHAT_BURST`/`ST_CHAT_RPM`）：有用户令牌按 `uid`，否则按可信 IP；超额 429 |
 | 记忆读接口（`/memory/facts`、`/memory/timeline`） | 配置 `ST_USER_TOKEN_SECRET` 后必须带 `X-User-Token`，`uid` 从令牌解析，query 不可信 |
 | 用户令牌签发（`POST /auth/token`） | 只接受管理 key |
+| 租户选择 | 令牌内租户优先且不可被头覆盖；未配令牌时 `X-Tenant-ID` 是自声明，仅限内网/单机 |
 
 **公网模式**（推荐）：
 
@@ -94,6 +96,22 @@ curl "http://127.0.0.1:8020/memory/facts?uid=ignored" -H "X-User-Token: <token>"
 ```
 
 令牌是 HMAC 签名（默认 7 天），过期或篡改返回 401；`/chat`、`/memory/*` 的 `uid` 一律以令牌为准，query 里的值被忽略。未设置密钥时保持旧的单机行为（demo/自托管），但公网实例不要这样跑。
+
+## 多租户（P1-1）
+
+库-per-tenant：每个租户独立目录 `data/tenants/<tid>/{scholar.db,chat_ctx.db,user_mem.db}`，租户之间不共享表，辅助库也不会写回全局 `data/`。
+
+```bash
+python scripts/tenant.py create acme --from-demo   # 复制演示库；不加 --from-demo 则建空 schema
+python scripts/tenant.py list
+```
+
+请求如何选租户：
+
+- **配了 `ST_USER_TOKEN_SECRET`**：`POST /auth/token?uid=alice&tenant_id=acme` 签发同时绑定 uid 与租户的令牌；请求带 `X-User-Token` 即可，若同时带的 `X-Tenant-ID` 与令牌不一致返回 403。
+- **未配令牌**（单机/内网）：可直接带 `X-Tenant-ID: acme`；这是自声明，不是安全边界，不要用于公网多租户。
+
+租户 id 只允许 `[a-z0-9][a-z0-9_-]{0,31}`，不存在返回 404；不带租户时走默认 `data/scholar.db`，旧部署行为不变。
 
 ## 数据
 

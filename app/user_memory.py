@@ -22,8 +22,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.config import DB_PATH
+from app import tenant
 
 MEM_DB = Path(os.environ.get("ST_MEM_DB", DB_PATH.parent / "user_mem.db"))
+
+
+def _mem_path() -> Path:
+    tid = tenant.get_current()
+    return tenant.db_path(tid).parent / "user_mem.db" if tid else MEM_DB
 
 
 """DDL创建了两张表 mem_fact:语义记忆 mem_event:情景记忆 """
@@ -66,12 +72,13 @@ def connect() -> sqlite3.Connection:
     会吞异常，如果表没建，就会**静默丢记忆**——评测里表现为"全都没记住"，
     排查成本很高（实测踩过）。
     """
-    MEM_DB.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(MEM_DB), timeout=10.0)
+    path = _mem_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=8000")
-    key = str(MEM_DB)
+    key = str(_mem_path())
     if key not in _ENSURED:
         for ddl in DDL:
             conn.execute(ddl)
@@ -230,7 +237,7 @@ def stats() -> dict:
         hist = conn.execute("SELECT COUNT(*) FROM mem_fact").fetchone()[0]
         ev = conn.execute("SELECT COUNT(*) FROM mem_event").fetchone()[0]
         return {"users": int(users), "facts_live": int(live), "facts_total": int(hist),
-                "events": int(ev), "db": str(MEM_DB)}
+                "events": int(ev), "db": str(_mem_path())}
     finally:
         conn.close()
 

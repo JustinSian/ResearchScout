@@ -117,7 +117,9 @@ async def middleware(request, call_next):
         return response
     finally:
         ms = round((time.perf_counter() - started) * 1000, 1)
+        from app import tenant
+
         inc("researchscout_http_requests_total",
             {"path": request.url.path, "status": str(status)})
         log("http_request", method=request.method, path=request.url.path,
-            status=status, ms=ms)
+            status=status, ms=ms, tenant=tenant.get_current())

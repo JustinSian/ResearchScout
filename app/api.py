@@ -27,6 +27,7 @@ from app.graph_analytics import (community_of, institution_graph, shortest_path)
 from app.dossiers import dossier as get_dossier, dossiers_summary
 from app import hooks, memory
 from app import user_auth
+from app import tenant
 from app import obs
 from app import facets as facet_mod
 from app import institutions as inst_mod
@@ -189,6 +190,35 @@ async def chat_rate_middleware(request: Request, call_next):
 @app.middleware("http")
 async def observability_middleware(request: Request, call_next):
     return await obs.middleware(request, call_next)
+
+
+@app.middleware("http")
+async def tenant_middleware(request: Request, call_next):
+    """P1-1：从令牌或 X-Tenant-ID 解析租户；令牌里的租户优先且不可被头覆盖。"""
+    tid = (request.headers.get("x-tenant-id") or "").strip().lower()
+    token_tid = ""
+    token = request.headers.get("x-user-token")
+    if token:
+        full = user_auth.verify_full(token)
+        if full:
+            token_tid = full[1]
+    if token_tid:
+        if tid and tid != token_tid:
+            return JSONResponse(status_code=403, content={"detail": "租户与令牌不匹配"})
+        tid = token_tid
+    if tid:
+        if user_auth.enabled() and not token_tid:
+            return JSONResponse(status_code=401, content={"detail": "切换租户需要 X-User-Token"})
+        if not tenant.valid(tid) or not tenant.exists(tid):
+            return JSONResponse(status_code=404, content={"detail": "租户不存在"})
+        tok = tenant.set_current(tid)
+    else:
+        tok = None
+    try:
+        return await call_next(request)
+    finally:
+        if tok is not None:
+            tenant.reset(tok)
 
 
 @app.get("/metrics")
@@ -652,7 +682,7 @@ def task_run(q: str = Query(..., description="自然语言目标，如：比较�
 
 
 @app.post("/auth/token")
-def issue_user_token(uid: str, ttl: int = 604800,
+def issue_user_token(uid: str, ttl: int = 604800, tenant_id: str = "",
                      _: None = Depends(require_key)) -> dict:
     """管理端签发用户令牌；令牌把 uid 绑定到 HMAC，客户端不再自填 uid。"""
     if not user_auth.enabled():
@@ -660,7 +690,10 @@ def issue_user_token(uid: str, ttl: int = 604800,
                             detail="未配置 ST_USER_TOKEN_SECRET，用户令牌不可用")
     if not uid.strip():
         raise HTTPException(status_code=400, detail="uid 不能为空")
-    return {"uid": uid, "token": user_auth.issue(uid, ttl), "expires_in": ttl}
+    if tenant_id and (not tenant.valid(tenant_id) or not tenant.exists(tenant_id)):
+        raise HTTPException(status_code=400, detail="tenant_id 不存在或非法")
+    return {"uid": uid, "tenant_id": tenant_id or None,
+            "token": user_auth.issue(uid, ttl, tenant_id), "expires_in": ttl}
 
 
 @app.get("/memory/facts")

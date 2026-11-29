@@ -14,8 +14,14 @@ import sqlite3
 from pathlib import Path
 
 from app.config import DB_PATH
+from app import tenant
 
 CTX_DB = Path(DB_PATH.parent / "chat_ctx.db")
+
+
+def _ctx_path():
+    tid = tenant.get_current()
+    return tenant.db_path(tid).parent / "chat_ctx.db" if tid else CTX_DB
 
 MAX_TURNS_KEEP = 40          # 每个会话最多保存 40 条消息
 WINDOW_TURNS = 8             # 默认读取最近 8 条消息
@@ -33,8 +39,9 @@ DDL = [
 
 
 def connect() -> sqlite3.Connection:
-    CTX_DB.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(CTX_DB), timeout=10.0)
+    path = _ctx_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=8000")
