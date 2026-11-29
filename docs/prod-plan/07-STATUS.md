@@ -44,10 +44,19 @@
 
 **边界**：只统计成功调用；流式路径的 usage 视提供商返回而定；只读库无法记账（`usage_available=false`），不影响回答。
 
+## P1-7 审计（基础版已完成）
+
+- `app/audit.py`：NDJSON 哈希链（`prev_hash`/`hash`/`seq`），支持 HMAC；
+- 中间件对管理写路径（`/model/config`、`/review/`、`/library/`、`/memory/fact`、`/auth/token`）自动记录；
+- `GET /audit?verify=true`（admin）返回条目并校验整链，篡改定位到行号。
+
+**边界**：同机日志可被整链重写；真正的不可否认需要外送 SIEM/WORM 或外部锚定。
+
 ## 剩余（GA/P1）
 
 - 租户管理 API/UI、按租户配额与跨租户统计
-- 审计不可否认性（P1-7）、ORCID 硬化、抽象再分发授权（法务）
+- 审计外送/外部锚定（SIEM、WORM）
+- ORCID 硬化、抽象再分发授权（法务）
 - 现有 `eval/lung_cancer.jsonl` 的基线切换提交
 
 ## 复验命令

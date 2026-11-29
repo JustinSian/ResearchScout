@@ -35,6 +35,8 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 | `ST_TENANT_DIR` | `data/tenants` | 多租户库根目录；每个租户一个子目录 |
 | `ST_MONTHLY_BUDGET_USD` | `0` | 单用户当月 LLM 预算（USD）；0 = 不限制 |
 | `ST_TENANT_MONTHLY_BUDGET_USD` | `0` | 整租户当月 LLM 预算（USD）；0 = 不限制 |
+| `ST_AUDIT_LOG` | `data/audit.ndjson` | 审计日志路径；多租户时跟随租户目录 |
+| `ST_AUDIT_HMAC_KEY` | 空 | 设置后审计哈希改用 HMAC-SHA256 |
 | `ST_CHAT_BURST` / `ST_CHAT_RPM` | 10 / 30 | `/chat` 每-IP 令牌桶限流 |
 | `ST_OPENALEX_KEY` | 空 | 库自动扩充用（可选） |
 | `ANYSEARCH_API_KEY` | 空 | 联网检索用（可选） |
@@ -124,6 +126,25 @@ python scripts/tenant.py list
 - `GET /usage?uid=...` 返回当月用量、预算与是否可记账（uid 按令牌解析）。
 
 只读 demo 库写不了用量，`/usage` 会返回 `usage_available: false`，但不影响回答。多租户下 `llm_usage` 随租户库隔离，租户预算天然按库统计。
+
+## 审计（P1-7）
+
+管理写操作（`/model/config`、`/review/`、`/library/`、`/memory/fact`、`/auth/token`）返回成功后，会向 `data/audit.ndjson`（多租户跟随租户目录）追加一行：
+
+```json
+{"ts":..., "seq":1, "actor":"admin", "action":"/model/config", "status":200,
+ "request_id":"...", "tenant":"", "prev_hash":"000...", "hash":"..."}
+```
+
+每行 `hash = HMAC/SHA256(prev_hash + 本行字段)`，形成哈希链。改动、删除或插入任意一行，`GET /audit?verify=true`（需 admin key）都会返回第一个断点：
+
+```bash
+curl "http://127.0.0.1:8020/audit?limit=50&verify=true" -H "X-API-Key: $ST_ADMIN_KEY"
+```
+
+日志**不记录请求体**，避免把密钥或用户输入写进去；`actor` 只区分 `admin` / `denied`。`ST_AUDIT_HMAC_KEY` 可把哈希换成 HMAC，`ST_AUDIT_LOG` 可换路径。
+
+**局限**：日志与数据同机时，拿到文件写权限的人可以整链重写。真正的不可否认性需要把日志实时外送到 SIEM/WORM，或定期把链头哈希签名锚定到外部存储。
 
 ## 数据
 

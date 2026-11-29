@@ -29,6 +29,7 @@ from app import hooks, memory
 from app import user_auth
 from app import tenant
 from app import obs
+from app import audit as audit_chain
 from app import quota, usage
 from app import facets as facet_mod
 from app import institutions as inst_mod
@@ -93,6 +94,9 @@ def _key_matches(supplied: str | None, expected: str) -> bool:
 
 # 默认读接口公开；显式打开读鉴权却漏配读 key 时拒绝，避免静默开放。
 _READ_OPEN = {"/", "/health", "/status", "/model/status", "/metrics", "/docs", "/openapi.json", "/redoc"}
+
+# P1-7：这些前缀下的写操作会进审计哈希链。
+AUDIT_PATHS = ("/model/config", "/review/", "/library/", "/memory/fact", "/auth/token")
 
 
 @app.middleware("http")
@@ -203,6 +207,22 @@ async def chat_rate_middleware(request: Request, call_next):
 @app.middleware("http")
 async def observability_middleware(request: Request, call_next):
     return await obs.middleware(request, call_next)
+
+
+def _valid_admin_key(raw: str | None) -> bool:
+    expected = _admin_key()
+    return bool(expected and raw and hmac.compare_digest(str(raw), str(expected)))
+
+
+@app.middleware("http")
+async def audit_middleware(request: Request, call_next):
+    response = await call_next(request)
+    if (request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and request.url.path.startswith(AUDIT_PATHS)):
+        actor = "admin" if _valid_admin_key(request.headers.get("x-api-key")) else "denied"
+        audit_chain.record(request.url.path, actor=actor, status=response.status_code,
+                     request_id=obs.current_request_id())
+    return response
 
 
 @app.middleware("http")
@@ -708,6 +728,16 @@ def issue_user_token(uid: str, ttl: int = 604800, tenant_id: str = "",
         raise HTTPException(status_code=400, detail="tenant_id 不存在或非法")
     return {"uid": uid, "tenant_id": tenant_id or None,
             "token": user_auth.issue(uid, ttl, tenant_id), "expires_in": ttl}
+
+
+@app.get("/audit")
+def audit_log(limit: int = 50, verify: bool = False,
+              _: None = Depends(require_key)) -> dict:
+    """管理端读取审计链；verify=true 时校验整条链。"""
+    out = {"entries": audit_chain.read(limit), "path": str(audit_chain.path())}
+    if verify:
+        out["chain"] = audit_chain.verify()
+    return out
 
 
 @app.get("/usage")
