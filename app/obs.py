@@ -103,6 +103,11 @@ def render() -> str:
         f"researchscout_chat_latency_ms_sum {lsum:g}",
         f"researchscout_chat_latency_ms_count {lcount:g}",
     ]
+    for name in ("researchscout_audit_webhook_sent_total",
+                 "researchscout_audit_webhook_failures_total",
+                 "researchscout_audit_webhook_dropped_total"):
+        total = sum(v for (n, _), v in counters.items() if n == name)
+        lines += [f"# TYPE {name} counter", f"{name} {total:g}"]
     return "\n".join(lines) + "\n"
 
 

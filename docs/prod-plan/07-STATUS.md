@@ -49,16 +49,17 @@
 
 - `app/audit.py`：NDJSON 哈希链（`prev_hash`/`hash`/`seq`），支持 HMAC；
 - 中间件对管理写路径（`/model/config`、`/review/`、`/library/`、`/memory/fact`、`/auth/token`）自动记录；
-- `GET /audit?verify=true`（admin）返回条目并校验整链，篡改定位到行号。
+- `GET /audit?verify=true`（admin）返回条目并校验整链，篡改定位到行号；
+- `ST_AUDIT_WEBHOOK`：后台单 worker 按 seq 顺序外送，失败只记指标，不阻塞业务。
 
-**边界**：同机日志可被整链重写；真正的不可否认需要外送 SIEM/WORM 或外部锚定。
+**边界**：同机日志可被整链重写；外送可缓解，但真正的 WORM/外部锚定仍需部署方接入 SIEM。
 
 ## 剩余（GA/P1）
 
 - 租户管理 UI、按租户配额与跨租户统计
-- 审计外送/外部锚定（SIEM、WORM）
+- 外部 WORM / 链头锚定（SIEM 接入已有 webhook）
 - ORCID 硬化、抽象再分发授权（法务）
-- 现有 `eval/lung_cancer.jsonl` 的基线切换提交
+- 全量库评测（demo 子集结论不可外推）
 
 ## 复验命令
 

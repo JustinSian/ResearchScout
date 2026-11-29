@@ -14,8 +14,10 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 from app.config import DB_PATH
@@ -24,6 +26,68 @@ from app import tenant
 _LOCK = threading.Lock()
 AUDIT_PATH = Path(os.environ.get("ST_AUDIT_LOG") or DB_PATH.parent / "audit.ndjson")
 GENESIS = "0" * 64
+
+# P1-7 外送：后台单 worker 保序 POST；失败不阻塞业务，只记指标。
+_QUEUE: "queue.Queue[dict]" = queue.Queue(maxsize=1000)
+_WORKER_LOCK = threading.Lock()
+_WORKER: threading.Thread | None = None
+
+
+def _webhook_url() -> str:
+    url = (os.environ.get("ST_AUDIT_WEBHOOK") or "").strip()
+    return url if url.startswith(("http://", "https://")) else ""
+
+
+def _post(entry: dict) -> None:
+    from app import obs
+
+    url = _webhook_url()
+    body = json.dumps(entry, ensure_ascii=False).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json",
+        "X-Audit-Seq": str(entry.get("seq")),
+        "X-Audit-Hash": str(entry.get("hash")),
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if 200 <= resp.status < 300:
+                obs.inc("researchscout_audit_webhook_sent_total")
+                return
+    except Exception:
+        pass
+    obs.inc("researchscout_audit_webhook_failures_total")
+
+
+def _worker_loop() -> None:
+    while True:
+        entry = _QUEUE.get()
+        try:
+            if _webhook_url():
+                _post(entry)
+        finally:
+            _QUEUE.task_done()
+
+
+def _ensure_worker() -> None:
+    global _WORKER
+    if not _webhook_url():
+        return
+    with _WORKER_LOCK:
+        if _WORKER is None or not _WORKER.is_alive():
+            _WORKER = threading.Thread(target=_worker_loop, name="audit-webhook", daemon=True)
+            _WORKER.start()
+
+
+def _enqueue(entry: dict) -> None:
+    if not _webhook_url():
+        return
+    from app import obs
+
+    try:
+        _ensure_worker()
+        _QUEUE.put_nowait(entry)
+    except queue.Full:
+        obs.inc("researchscout_audit_webhook_dropped_total")
 
 
 def path() -> Path:
@@ -80,9 +144,20 @@ def record(action: str, *, actor: str = "", status: int = 0, request_id: str = "
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
+            _enqueue(entry)
             return entry
     except Exception:
         return None
+
+
+def flush(timeout: float = 5.0) -> bool:
+    """等待外送队列清空（测试/停机前用）；超时返回 False。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _QUEUE.unfinished_tasks == 0:
+            return True
+        time.sleep(0.02)
+    return _QUEUE.unfinished_tasks == 0
 
 
 def read(limit: int = 50) -> list[dict]:

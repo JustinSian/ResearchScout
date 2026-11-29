@@ -37,6 +37,7 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 | `ST_TENANT_MONTHLY_BUDGET_USD` | `0` | 整租户当月 LLM 预算（USD）；0 = 不限制 |
 | `ST_AUDIT_LOG` | `data/audit.ndjson` | 审计日志路径；多租户时跟随租户目录 |
 | `ST_AUDIT_HMAC_KEY` | 空 | 设置后审计哈希改用 HMAC-SHA256 |
+| `ST_AUDIT_WEBHOOK` | 空 | 审计条目实时 POST 到该 URL（http/https）；失败不阻塞业务 |
 | `ST_CHAT_BURST` / `ST_CHAT_RPM` | 10 / 30 | `/chat` 每-IP 令牌桶限流 |
 | `ST_OPENALEX_KEY` | 空 | 库自动扩充用（可选） |
 | `ANYSEARCH_API_KEY` | 空 | 联网检索用（可选） |
@@ -154,6 +155,8 @@ curl "http://127.0.0.1:8020/audit?limit=50&verify=true" -H "X-API-Key: $ST_ADMIN
 ```
 
 日志**不记录请求体**，避免把密钥或用户输入写进去；`actor` 只区分 `admin` / `denied`。`ST_AUDIT_HMAC_KEY` 可把哈希换成 HMAC，`ST_AUDIT_LOG` 可换路径。
+
+**外送（可选）**：设置 `ST_AUDIT_WEBHOOK=https://siem.example/ingest` 后，每条审计记录会进入后台单 worker 队列，按 `seq` 顺序 POST JSON（头带 `X-Audit-Seq` / `X-Audit-Hash`，3 秒超时）。失败只增加 `researchscout_audit_webhook_failures_total`，不阻塞请求；队列满时丢最旧并计 `..._dropped_total`。外送成功后，日志即使在本机被重写，SIEM 里仍有原始链。
 
 **局限**：日志与数据同机时，拿到文件写权限的人可以整链重写。真正的不可否认性需要把日志实时外送到 SIEM/WORM，或定期把链头哈希签名锚定到外部存储。
 

@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml/badge.svg)](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![Test functions](https://img.shields.io/badge/tests-474%20functions-blue.svg)](#测试与评测)
+[![Test functions](https://img.shields.io/badge/tests-477%20functions-blue.svg)](#测试与评测)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [快速开始](#快速开始) · [核心能力](#核心能力) · [架构](#架构) · [评测](#测试与评测) · [API](#api) · [部署](DEPLOY.md)
@@ -137,10 +137,10 @@ curl "http://127.0.0.1:8020/chat?q=那这些人里谁被引最高&uid=demo&sid=s
 
 ## 测试与评测
 
-474 个测试函数（pytest 收集 559 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
+477 个测试函数（pytest 收集 562 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
 
 ```bash
-python -m pytest tests -q          # 474 个测试函数（pytest 收集 559 项，含参数化）
+python -m pytest tests -q          # 477 个测试函数（pytest 收集 562 项，含参数化）
 python -m app.eval_agent           # Agent 级：多轮 + 记忆 + 拒答（14 条）
 python -m app.eval_memory          # 记忆五能力（50 条）
 python -m app.rsi --generations 3 --dry-run   # 自我改进（不落库）
@@ -222,7 +222,7 @@ app/
 web/index.html      单文件前端（10 视图）
 eval/               agent_cases · memory · rsi_dev/heldout/perturbed · answers
 docs/               里程碑设计文档
-tests/              474 个测试函数（pytest 收集 559 项，含参数化）
+tests/              477 个测试函数（pytest 收集 562 项，含参数化）
 ```
 
 ## 设计取舍与局限
