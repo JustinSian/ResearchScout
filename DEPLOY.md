@@ -110,6 +110,17 @@ python scripts/tenant.py create acme --from-demo   # 复制演示库；不加 --
 python scripts/tenant.py list
 ```
 
+管理 API（需 admin key，创建动作会进审计链）：
+
+```bash
+curl "http://127.0.0.1:8020/tenants" -H "X-API-Key: $ST_ADMIN_KEY"
+curl -X POST "http://127.0.0.1:8020/tenants" -H "X-API-Key: $ST_ADMIN_KEY" \
+  -H "Content-Type: application/json" -d '{"id":"acme","from_demo":true}'
+curl "http://127.0.0.1:8020/tenants/acme" -H "X-API-Key: $ST_ADMIN_KEY"
+```
+
+没有删除接口：下线租户请停服后手工归档整个目录，避免误删。`GET /tenants/{id}` 返回库大小、人数/论文数、schema 版本与当月 LLM 花费。
+
 请求如何选租户：
 
 - **配了 `ST_USER_TOKEN_SECRET`**：`POST /auth/token?uid=alice&tenant_id=acme` 签发同时绑定 uid 与租户的令牌；请求带 `X-User-Token` 即可，若同时带的 `X-Tenant-ID` 与令牌不一致返回 403。

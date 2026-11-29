@@ -31,6 +31,7 @@ from app import tenant
 from app import obs
 from app import audit as audit_chain
 from app import quota, usage
+from app import tenant_admin
 from app import facets as facet_mod
 from app import institutions as inst_mod
 from app import venues as venue_mod
@@ -96,7 +97,7 @@ def _key_matches(supplied: str | None, expected: str) -> bool:
 _READ_OPEN = {"/", "/health", "/status", "/model/status", "/metrics", "/docs", "/openapi.json", "/redoc"}
 
 # P1-7：这些前缀下的写操作会进审计哈希链。
-AUDIT_PATHS = ("/model/config", "/review/", "/library/", "/memory/fact", "/auth/token")
+AUDIT_PATHS = ("/model/config", "/review/", "/library/", "/memory/fact", "/auth/token", "/tenants")
 
 
 @app.middleware("http")
@@ -728,6 +729,34 @@ def issue_user_token(uid: str, ttl: int = 604800, tenant_id: str = "",
         raise HTTPException(status_code=400, detail="tenant_id 不存在或非法")
     return {"uid": uid, "tenant_id": tenant_id or None,
             "token": user_auth.issue(uid, ttl, tenant_id), "expires_in": ttl}
+
+
+@app.get("/tenants")
+def tenants_list(_: None = Depends(require_key)) -> dict:
+    """管理端：租户列表 + 每库规模/当月用量。"""
+    return {"tenants": tenant_admin.list_all()}
+
+
+@app.post("/tenants")
+def tenants_create(payload: dict, _: None = Depends(require_key)) -> dict:
+    """管理端：创建租户（默认空 schema；from_demo=true 复制演示库）。"""
+    tid = str(payload.get("id") or "").strip().lower()
+    try:
+        return tenant_admin.create(tid, bool(payload.get("from_demo")))
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/tenants/{tid}")
+def tenant_detail(tid: str, _: None = Depends(require_key)) -> dict:
+    try:
+        return tenant_admin.info(tid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/audit")

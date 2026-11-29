@@ -31,9 +31,10 @@
 - `app/tenant.py`：库-per-tenant，`ST_TENANT_DIR`，请求级 ContextVar；
 - `db.connect()` 与 `chat_ctx.db` / `user_mem.db` 全部跟随租户目录；
 - 令牌可绑定租户（`POST /auth/token?...&tenant_id=`），头与令牌不一致 403；
-- `scripts/tenant.py create|list`。
+- `scripts/tenant.py create|list`；
+- 管理 API：`GET /tenants`、`POST /tenants`、`GET /tenants/{id}`（详情含规模/当月花费），创建动作进审计链。
 
-**边界**：未配令牌时 `X-Tenant-ID` 只是自声明，不能作为安全边界；没有租户管理 API/UI、按租户配额、跨租户统计。
+**边界**：未配令牌时 `X-Tenant-ID` 只是自声明，不能作为安全边界；没有删除接口、按租户配额与跨租户统计。
 
 ## P1-2 用量与预算（基础版已完成）
 
@@ -54,7 +55,7 @@
 
 ## 剩余（GA/P1）
 
-- 租户管理 API/UI、按租户配额与跨租户统计
+- 租户管理 UI、按租户配额与跨租户统计
 - 审计外送/外部锚定（SIEM、WORM）
 - ORCID 硬化、抽象再分发授权（法务）
 - 现有 `eval/lung_cancer.jsonl` 的基线切换提交
