@@ -33,6 +33,8 @@ ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 
 | `ST_USER_TOKEN_SECRET` | 空 | 用户令牌签名密钥；配置后 `uid` 只能来自 `X-User-Token` |
 | `ST_TRUST_PROXY` | `0` | `1` = 信任 `X-Forwarded-For`（仅当反代已清洗该头） |
 | `ST_TENANT_DIR` | `data/tenants` | 多租户库根目录；每个租户一个子目录 |
+| `ST_MONTHLY_BUDGET_USD` | `0` | 单用户当月 LLM 预算（USD）；0 = 不限制 |
+| `ST_TENANT_MONTHLY_BUDGET_USD` | `0` | 整租户当月 LLM 预算（USD）；0 = 不限制 |
 | `ST_CHAT_BURST` / `ST_CHAT_RPM` | 10 / 30 | `/chat` 每-IP 令牌桶限流 |
 | `ST_OPENALEX_KEY` | 空 | 库自动扩充用（可选） |
 | `ANYSEARCH_API_KEY` | 空 | 联网检索用（可选） |
@@ -112,6 +114,16 @@ python scripts/tenant.py list
 - **未配令牌**（单机/内网）：可直接带 `X-Tenant-ID: acme`；这是自声明，不是安全边界，不要用于公网多租户。
 
 租户 id 只允许 `[a-z0-9][a-z0-9_-]{0,31}`，不存在返回 404；不带租户时走默认 `data/scholar.db`，旧部署行为不变。
+
+## 用量与预算（P1-2）
+
+每次成功的 LLM 调用写一行 `llm_usage`（uid / model / prompt+completion tokens / cost / 时间）。成本按**模型单价**计算（`app/pricing.py`，前缀匹配；未知模型退回 0.30/1.20），`LLM_PRICE_INPUT/OUTPUT` 仍可覆盖私有折扣价——换模型后不再沿用旧价。
+
+- `ST_MONTHLY_BUDGET_USD`：单用户当月上限；`ST_TENANT_MONTHLY_BUDGET_USD`：整租户上限；`0` 表示不限制。
+- 达到 **80%** 记 `quota_soft` 日志；达到 **100%** 后 `/chat` 与流式入口直接返回 **402**，不会调用模型。
+- `GET /usage?uid=...` 返回当月用量、预算与是否可记账（uid 按令牌解析）。
+
+只读 demo 库写不了用量，`/usage` 会返回 `usage_available: false`，但不影响回答。多租户下 `llm_usage` 随租户库隔离，租户预算天然按库统计。
 
 ## 数据
 

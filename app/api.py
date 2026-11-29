@@ -29,6 +29,7 @@ from app import hooks, memory
 from app import user_auth
 from app import tenant
 from app import obs
+from app import quota, usage
 from app import facets as facet_mod
 from app import institutions as inst_mod
 from app import venues as venue_mod
@@ -152,6 +153,16 @@ def _rate_key(request: Request | None) -> str:
     return f"ip:{_client_ip(request)}"
 
 
+def _quota_gate(uid: str) -> None:
+    """P1-2：月度预算硬闸门；soft 只记日志，不拦。"""
+    info = quota.check(uid)
+    if info.get("blocked"):
+        raise HTTPException(status_code=402, detail=info.get("reason") or "本月预算已用尽")
+    if info.get("soft"):
+        obs.log("quota_soft", uid=uid, user_spent=info.get("user_spent_usd"),
+                tenant_spent=info.get("tenant_spent_usd"))
+
+
 def _chat_gate(request: Request | None) -> None:
     state = getattr(request, "state", None)
     if state is not None and getattr(state, "chat_rate_checked", False):
@@ -171,9 +182,11 @@ def _resolve_uid(request: Request | None, uid: str) -> str:
         bound = user_auth.verify(token)
         if not bound:
             raise HTTPException(status_code=401, detail="用户令牌无效或已过期")
+        usage.set_uid(bound)
         return bound
     if user_auth.enabled():
         raise HTTPException(status_code=401, detail="需要 X-User-Token")
+    usage.set_uid(uid)
     return uid
 
 
@@ -195,6 +208,7 @@ async def observability_middleware(request: Request, call_next):
 @app.middleware("http")
 async def tenant_middleware(request: Request, call_next):
     """P1-1：从令牌或 X-Tenant-ID 解析租户；令牌里的租户优先且不可被头覆盖。"""
+    usage.set_uid("")
     tid = (request.headers.get("x-tenant-id") or "").strip().lower()
     token_tid = ""
     token = request.headers.get("x-user-token")
@@ -696,6 +710,13 @@ def issue_user_token(uid: str, ttl: int = 604800, tenant_id: str = "",
             "token": user_auth.issue(uid, ttl, tenant_id), "expires_in": ttl}
 
 
+@app.get("/usage")
+def usage_status(uid: str = "", request: Request = None) -> dict:
+    """当月用量与预算状态（uid 按令牌解析）。"""
+    uid = _resolve_uid(request, uid)
+    return quota.status(uid)
+
+
 @app.get("/memory/facts")
 def memory_facts(uid: str, as_of: str = "", limit: int = 50,
                  request: Request = None) -> dict:
@@ -1113,7 +1134,9 @@ def chat(q: str = Query(..., description="自然语言问题"),
          request: Request = None) -> dict:
     _chat_gate(request)
     # Supervisor 调度：kb / task / web / hybrid，并仲裁合并
-    return _timed_supervise(q, sid, _resolve_uid(request, uid))
+    uid = _resolve_uid(request, uid)
+    _quota_gate(uid)
+    return _timed_supervise(q, sid, uid)
 
 
 @app.get("/chat")
@@ -1121,7 +1144,9 @@ def chat_get(q: str = Query(..., description="自然语言问题（GET 别名，
              sid: str = Query(""), uid: str = Query(""),
              request: Request = None) -> dict:
     _chat_gate(request)
-    return _timed_supervise(q, sid, _resolve_uid(request, uid))
+    uid = _resolve_uid(request, uid)
+    _quota_gate(uid)
+    return _timed_supervise(q, sid, uid)
 
 
 @app.get("/agent/tools")
@@ -1151,6 +1176,7 @@ async def chat_stream(q: str = Query(...), sid: str = Query(""),
     """
     _chat_gate(request)
     uid = _resolve_uid(request, uid)
+    _quota_gate(uid)
     import asyncio
     import json as _json
 

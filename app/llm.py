@@ -30,6 +30,7 @@ from pathlib import Path
 import httpx
 
 from app import secrets_store
+from app import pricing, usage
 
 DEFAULT_BASE = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
@@ -103,17 +104,24 @@ def json_mode() -> str:
 
 def price_input() -> float:
     _ensure_env()
-    return float(os.environ.get("LLM_PRICE_INPUT") or os.environ.get("DEEPSEEK_PRICE_INPUT") or "0.30")
+    return pricing.price_in(model())
 
 
 def price_output() -> float:
     _ensure_env()
-    return float(os.environ.get("LLM_PRICE_OUTPUT") or os.environ.get("DEEPSEEK_PRICE_OUTPUT") or "1.20")
+    return pricing.price_out(model())
 
 
 def cost_usd(prompt_tokens: int, completion_tokens: int) -> float:
     return round((prompt_tokens or 0) / 1e6 * price_input()
                  + (completion_tokens or 0) / 1e6 * price_output(), 8)
+
+def _record_usage(pt: int, ct: int) -> None:
+    try:
+        usage.record(model(), pt, ct, cost_usd(pt, ct))
+    except Exception:
+        pass
+
 
 
 def chat_json(system: str, user: str, *, timeout: float = 40.0,
@@ -166,6 +174,7 @@ def chat_json(system: str, user: str, *, timeout: float = 40.0,
                 return {"ok": False, "error": f"返回不是合法 JSON: {exc}",
                         "ms": round((time.perf_counter() - t0) * 1000, 1),
                         "usage": usage, "raw": text[:300]}
+            _record_usage(pt, ct)
             return {"ok": True, "data": data,
                     "usage": {"prompt_tokens": pt, "completion_tokens": ct},
                     "cost_usd": cost_usd(pt, ct),
@@ -228,6 +237,7 @@ def chat_with_tools(messages: list[dict], tools: list[dict], *, timeout: float =
             usage = body.get("usage") or {}
             pt = int(usage.get("prompt_tokens") or 0)
             ct = int(usage.get("completion_tokens") or 0)
+            _record_usage(pt, ct)
             return {"ok": True, "message": msg,
                     "usage": {"prompt_tokens": pt, "completion_tokens": ct},
                     "cost_usd": cost_usd(pt, ct),
@@ -256,6 +266,7 @@ def chat_text(messages: list[dict], *, timeout: float = 60.0) -> dict:
         usage = body.get("usage") or {}
         pt = int(usage.get("prompt_tokens") or 0)
         ct = int(usage.get("completion_tokens") or 0)
+        _record_usage(pt, ct)
         return {"ok": True, "text": (msg.get("content") or "").strip(),
                 "usage": {"prompt_tokens": pt, "completion_tokens": ct},
                 "cost_usd": cost_usd(pt, ct),
@@ -321,6 +332,7 @@ def chat_stream(messages: list[dict], *, timeout: float = 120.0,
                             except Exception:
                                 pass
         text = "".join(parts).strip()
+        _record_usage(pt, ct)
         return {"ok": True, "text": text,
                 "usage": {"prompt_tokens": pt, "completion_tokens": ct},
                 "cost_usd": cost_usd(pt, ct),

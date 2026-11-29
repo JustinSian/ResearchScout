@@ -35,9 +35,17 @@
 
 **边界**：未配令牌时 `X-Tenant-ID` 只是自声明，不能作为安全边界；没有租户管理 API/UI、按租户配额、跨租户统计。
 
+## P1-2 用量与预算（基础版已完成）
+
+- `app/pricing.py`：模型→单价映射，修掉“换模型仍按旧价记账”；
+- `app/usage.py`：每次成功 LLM 调用落 `llm_usage`（uid/tokens/cost/时间）；
+- `app/quota.py`：个人/租户月度预算，80% soft 日志、100% 402；
+- `GET /usage` 返回用量与预算状态。
+
+**边界**：只统计成功调用；流式路径的 usage 视提供商返回而定；只读库无法记账（`usage_available=false`），不影响回答。
+
 ## 剩余（GA/P1）
 
-- P1-2 配额/预算闸门与模型→价格映射
 - 租户管理 API/UI、按租户配额与跨租户统计
 - 审计不可否认性（P1-7）、ORCID 硬化、抽象再分发授权（法务）
 - 现有 `eval/lung_cancer.jsonl` 的基线切换提交
