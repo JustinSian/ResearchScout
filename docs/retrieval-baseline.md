@@ -99,6 +99,14 @@ ST_DB=data/snapshot/demo.db python -m app.eval_experts --file eval/expert_gold_d
 | Lung（原金标） | 0.20 | 0.80 | 0.33 |
 | Lung cancer（原金标） | 0.00 | 0.00 | 0.00 |
 
+复现文件：`eval/experiments/lung_cancer_rewrite.jsonl`（只把 ex-08 的 query 从 `Lung` 改成 `Lung cancer`，其余 8 条不动）：
+
+```bash
+ST_DB=data/snapshot/demo.db python -m app.eval_experts --file eval/experiments/lung_cancer_rewrite.jsonl
+```
+
+整体指标（2026-11-29 复跑）：**R@5 59.2% / R@10 88.9% / MRR 0.889 / 覆盖 89%**——比原基线（61.4% / 97.8% / 0.926 / 100%）更差，ex-08 完全未命中。
+
 看起来“改写后更差”，但这个对比**方法上不成立**：
 
 - 金标是“**Lung** 标签下被引最高的人”；
