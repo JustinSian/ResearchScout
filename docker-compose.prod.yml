@@ -1,0 +1,41 @@
+services:
+  app:
+    build: .
+    image: researchscout:prod
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      ST_DB: /app/data/snapshot/demo.db
+      ST_MEM_DB: /app/state/user_mem.db
+      ST_RERANK_DIR: /app/no-reranker
+    volumes:
+      # 只读挂 demo 库；目录本身可写，SQLite 才能在同目录建 -wal/-shm
+      - ./data/snapshot/demo.db:/app/data/snapshot/demo.db:ro
+      # 记忆库/会话库/审计日志持久化
+      - ./state:/app/state
+    expose:
+      - "8020"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8020/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  caddy_data:
+  caddy_config:
