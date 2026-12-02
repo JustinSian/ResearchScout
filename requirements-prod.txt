@@ -1,0 +1,8 @@
+# Production runtime deps (no reranker model, no test deps).
+# transformers + onnxruntime are optional: only needed when CE rerank is enabled.
+# With ST_RERANK_DIR=/app/no-reranker they are never imported; rerank falls back to lexical.
+fastapi==0.104.1
+uvicorn==0.24.0
+langgraph==1.2.18
+numpy==1.26.4
+httpx==0.28.1

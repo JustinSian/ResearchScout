@@ -12,8 +12,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Keep the installation entry point identical to scripts/setup.sh.
-COPY requirements.txt ./requirements.txt
-RUN python -m pip install --no-cache-dir -r requirements.txt \
+# 生产镜像只装运行依赖；重排模型（transformers/onnxruntime）不装，缺失时自动降级。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+COPY requirements-prod.txt ./requirements-prod.txt
+RUN python -m pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements-prod.txt \
     && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --create-home app \
     && mkdir -p /app/data/snapshot /app/state \
