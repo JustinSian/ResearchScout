@@ -18,9 +18,8 @@ echo "$status" | grep -q '"configured":true' || fail "/status 模型未配置"
 echo "$status" | grep -qE '"engine": ?"llm"' || fail "/status engine 不是 llm（检查 ST_CHAT_ENGINE）"
 
 echo "[3/3] /chat 真实对话"
-resp="$(curl -fsS --max-time 120 -X POST "$BASE/chat" \
-  -H 'Content-Type: application/json' \
-  -d "{\"query\":\"$QUERY\"}")" || fail "/chat 请求失败"
+resp="$(curl -fsS --max-time 120 -G "$BASE/chat" \
+  --data-urlencode "q=$QUERY")" || fail "/chat 请求失败"
 echo "$resp" | grep -q "钟南山" || fail "/chat 未返回预期内容"
 
 echo "SMOKE OK"
