@@ -1,7 +1,12 @@
 # 没有域名时：直接用 IP 访问（HTTP）
 :80 {
     encode gzip
-    reverse_proxy app:8020
+    reverse_proxy app:8020 {
+        transport http {
+            dial_timeout 10s
+            response_header_timeout 120s
+        }
+    }
 }
 
 # 有域名时：把上面整段替换成下面这段，Caddy 会自动申请 HTTPS 证书

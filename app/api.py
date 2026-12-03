@@ -284,6 +284,7 @@ def status() -> dict:
     from app import llm, model_config
     from app.rerank_ce import available as rerank_available
     out = {
+        "engine": os.environ.get("ST_CHAT_ENGINE") or "classic",
         "llm": {"configured": llm.configured(), "model": llm.model(),
                 "base_url": llm.base_url()},
         "rerank": {"available": rerank_available()},

@@ -6,6 +6,9 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     image: researchscout:prod
     restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
     env_file: .env
     environment:
       ST_DB: /app/data/snapshot/demo.db
@@ -15,7 +18,7 @@ services:
       # 只读挂 demo 库；目录本身可写，SQLite 才能在同目录建 -wal/-shm
       - ./data/snapshot/demo.db:/app/data/snapshot/demo.db:ro
       # 记忆库/会话库/审计日志持久化
-      - ./state:/app/state
+      - state:/app/state
     expose:
       - "8020"
     healthcheck:
@@ -40,5 +43,6 @@ services:
         condition: service_healthy
 
 volumes:
+  state:
   caddy_data:
   caddy_config:
