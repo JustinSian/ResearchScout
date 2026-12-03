@@ -91,7 +91,7 @@
 
 ## Docker 快速开始
 
-需要 Docker Engine/Desktop 与 Compose v2，**无需任何 API key**；镜像包含 60 位学者的演示库。首次构建会安装 `requirements.txt`，耗时取决于下载速度。
+需要 Docker Engine/Desktop 与 Compose v2，**无需任何 API key**；镜像包含 60 位学者的演示库。首次构建会安装 `requirements-prod.txt`（生产依赖，不含重排模型），耗时取决于下载速度。
 
 ```bash
 git clone https://github.com/JustinSian/ResearchScout.git ResearchScout
@@ -106,6 +106,18 @@ docker compose -f ResearchScout/docker-compose.yml up --build -d
 Compose 仅将演示库文件只读挂载到容器，服务只监听本机端口。当前应用尚无完整的 `ST_READONLY` 契约：缓存写入可能被只读库拒绝，会话与记忆等辅助库仍在容器可写层，删除容器后不保留。未配置 `ST_ADMIN_KEY` 或兼容别名 `ST_API_KEY` 时，管理接口（如 `/model/config`）返回 503；这不代表聊天等业务写路径均已禁用。此配置用于本地体验。完整 LLM 配置见下方原生 Python 启动方式。
 
 在克隆目录运行 `docker compose logs app` 查看日志，`docker compose down` 停止服务。
+
+### 生产模式（LLM + 反代 + 持久化）
+
+```bash
+cp .env.example .env      # 填 LLM_API_KEY，并设 ST_CHAT_ENGINE=llm
+docker compose -f docker-compose.prod.yml up -d --build
+bash scripts/smoke.sh     # health / status / chat 一条命令验收
+```
+
+- Caddy 监听 80/443，应用 8020 不暴露公网；
+- 记忆库放在 `state` 命名卷，容器重建不丢；
+- `/status` 直接返回 `engine` 与模型配置，便于运维定位。
 
 ## 快速开始
 
