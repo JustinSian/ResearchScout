@@ -19,7 +19,7 @@ jobs:
       - name: 安装生产依赖 + pytest（不含重排模型；缺失时走词法兜底，验证"无硬依赖"）
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-prod.txt pytest==7.4.0
+          pip install -r requirements-langgraph.txt pytest==7.4.0
       - name: 单元测试（每进程临时副本，拒绝仓库内 ST_DB）
         run: python -m pytest tests -q
       - name: README 与代码一致（数字/章节/文件）

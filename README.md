@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml/badge.svg)](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![Test functions](https://img.shields.io/badge/tests-480%20functions-blue.svg)](#测试与评测)
+[![Test functions](https://img.shields.io/badge/tests-482%20functions-blue.svg)](#测试与评测)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [快速开始](#快速开始) · [核心能力](#核心能力) · [架构](#架构) · [评测](#测试与评测) · [API](#api) · [部署](DEPLOY.md)
@@ -178,10 +178,10 @@ curl "http://127.0.0.1:8020/chat?q=那这些人里谁被引最高&uid=demo&sid=s
 
 ## 测试与评测
 
-480 个测试函数（pytest 收集 565 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
+482 个测试函数（pytest 收集 567 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
 
 ```bash
-python -m pytest tests -q          # 480 个测试函数（pytest 收集 565 项，含参数化）
+python -m pytest tests -q          # 482 个测试函数（pytest 收集 567 项，含参数化）
 python -m app.eval_agent           # Agent 级：多轮 + 记忆 + 拒答（14 条）
 python -m app.eval_memory          # 记忆五能力（50 条）
 python -m app.rsi --generations 3 --dry-run   # 自我改进（不落库）
@@ -263,7 +263,7 @@ app/
 web/index.html      单文件前端（10 视图）
 eval/               agent_cases · memory · rsi_dev/heldout/perturbed · answers
 docs/               里程碑设计文档
-tests/              480 个测试函数（pytest 收集 565 项，含参数化）
+tests/              482 个测试函数（pytest 收集 567 项，含参数化）
 ```
 
 ## 设计取舍与局限
@@ -318,3 +318,18 @@ python scripts/check_readme.py    # 数字/章节/文件一致性
 ## License
 
 [MIT](LICENSE) · 数据来自 [OpenAlex](https://openalex.org/)（CC0），LLM 使用 [DeepSeek API](https://platform.deepseek.com/)。
+
+
+### LangGraph 版本（可选）
+
+默认 LLM 循环是自研的，便于控制预算、强制收尾和拒答；`app/langgraph_agent.py`
+用 LangGraph 的 `create_react_agent` 提供一份**对照实现**，同一组工具挂到标准框架上。
+
+```bash
+pip install -r requirements-langgraph.txt
+ST_DB=data/snapshot/demo.db python -m app.langgraph_agent "帮我找几位研究哮喘的专家"
+```
+
+classic 路径（`app/agent.py`）本来就用 LangGraph 的 `planner → execute → compose` 图；
+这个文件补的是 **LLM 工具循环** 的图版本。它不进入生产镜像，避免为了演示把
+`langchain-openai` 打进 407MB 的镜像。
