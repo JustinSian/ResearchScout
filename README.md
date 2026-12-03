@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml/badge.svg)](https://github.com/JustinSian/ResearchScout/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![Test functions](https://img.shields.io/badge/tests-478%20functions-blue.svg)](#测试与评测)
+[![Test functions](https://img.shields.io/badge/tests-480%20functions-blue.svg)](#测试与评测)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [快速开始](#快速开始) · [核心能力](#核心能力) · [架构](#架构) · [评测](#测试与评测) · [API](#api) · [部署](DEPLOY.md)
@@ -119,6 +119,35 @@ bash scripts/smoke.sh     # health / status / chat 一条命令验收
 - 记忆库放在 `state` 命名卷，容器重建不丢；
 - `/status` 直接返回 `engine` 与模型配置，便于运维定位。
 
+### MCP server（Claude Desktop / Cursor）
+
+仓库自带一个**不依赖 SDK** 的 MCP stdio server，暴露 6 个工具：
+`search_experts` / `get_profile` / `compare_experts` / `find_reviewers` / `ask` / `health`。
+
+```bash
+ST_DB=data/snapshot/demo.db python -m app.mcp_server
+```
+
+Claude Desktop 配置（`claude_desktop_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "researchscout": {
+      "command": "python",
+      "args": ["-m", "app.mcp_server"],
+      "env": {"ST_DB": "/absolute/path/to/ResearchScout/data/snapshot/demo.db"}
+    }
+  }
+}
+```
+
+Docker 方式：
+
+```bash
+docker run -i --rm -e ST_DB=/app/data/snapshot/demo.db researchscout:prod   python -m app.mcp_server
+```
+
 ## 快速开始
 
 ```bash
@@ -149,10 +178,10 @@ curl "http://127.0.0.1:8020/chat?q=那这些人里谁被引最高&uid=demo&sid=s
 
 ## 测试与评测
 
-478 个测试函数（pytest 收集 563 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
+480 个测试函数（pytest 收集 565 项，含参数化）；函数数由静态守护核对，是否通过以 CI 运行结果为准。
 
 ```bash
-python -m pytest tests -q          # 478 个测试函数（pytest 收集 563 项，含参数化）
+python -m pytest tests -q          # 480 个测试函数（pytest 收集 565 项，含参数化）
 python -m app.eval_agent           # Agent 级：多轮 + 记忆 + 拒答（14 条）
 python -m app.eval_memory          # 记忆五能力（50 条）
 python -m app.rsi --generations 3 --dry-run   # 自我改进（不落库）
@@ -234,7 +263,7 @@ app/
 web/index.html      单文件前端（10 视图）
 eval/               agent_cases · memory · rsi_dev/heldout/perturbed · answers
 docs/               里程碑设计文档
-tests/              478 个测试函数（pytest 收集 563 项，含参数化）
+tests/              480 个测试函数（pytest 收集 565 项，含参数化）
 ```
 
 ## 设计取舍与局限

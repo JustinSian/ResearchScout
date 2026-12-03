@@ -95,8 +95,9 @@ def _search_experts(query: str, limit: int = 5) -> dict:
     data = top_experts(sort="cites", topic=query, limit=min(int(limit), 20))
     return {"count": data.get("total", 0),
             "items": [{"pid": i["pid"], "name": i.get("name_zh") or i["name"],
-                       "inst": i.get("last_inst"), "works": i.get("works_count"),
-                       "cites": i.get("cited_by_count")} for i in data.get("items", [])]}
+                       "inst": i.get("inst_zh") or i.get("inst"),
+                       "works": i.get("works"), "cites": i.get("cites")}
+                      for i in data.get("items", [])]}
 
 
 def _get_profile(pid: int) -> dict:
