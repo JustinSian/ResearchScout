@@ -44,7 +44,7 @@
 | **受控 RSI** | 白名单策略变异 → dev 评估 → held-out 闸门 → 晋级/回滚，全程预算与审计 | 检索策略变好，但可以被"拒绝"和"回滚" |
 | **画像/方向可用性** | 修工具结果截断 + 本地兜底，47,654 人全部能回答"研究方向/合作者"（此前只有 102 人有深档案） | "换模型，刷新就生效" |
 | **模型可切换** | 任意 OpenAI 兼容端点（OpenAI/DeepSeek/Moonshot/GLM/Qwen/OpenRouter/vLLM），界面填地址/模型/Key 即时生效，带连通性与工具调用探测 | "换个模型，刷新页面就生效" |
-| **评测数据集** | Agent 14 条（多轮/记忆/拒答）+ 记忆 50 条（五能力）+ RSI dev/heldout/perturbed | 每个数字都能用仓库内命令复现 |
+| **评测数据集** | Agent 14 条（多轮/记忆/拒答）+ 记忆 50 条（五能力）+ RSI dev/heldout/perturbed | 每个数字都有对应命令与数据口径（全量库指标需先建库） |
 
 ## 技术栈
 
@@ -148,6 +148,20 @@ Docker 方式：
 docker run -i --rm -e ST_DB=/app/data/snapshot/demo.db researchscout:prod   python -m app.mcp_server
 ```
 
+### LangGraph 版本（可选）
+
+默认 LLM 循环是自研的，便于控制预算、强制收尾和拒答；`app/langgraph_agent.py`
+用 LangGraph 的 `create_react_agent` 提供一份**对照实现**，同一组工具挂到标准框架上。
+
+```bash
+pip install -r requirements-langgraph.txt
+ST_DB=data/snapshot/demo.db python -m app.langgraph_agent "帮我找几位研究哮喘的专家"
+```
+
+classic 路径（`app/agent.py`）本来就用 LangGraph 的 `planner → execute → compose` 图；
+这个文件补的是 **LLM 工具循环** 的图版本。它不进入生产镜像，避免为了演示把
+`langchain-openai` 打进 407MB 的镜像。
+
 ## 快速开始
 
 ```bash
@@ -225,6 +239,11 @@ python -m app.rsi --generations 3 --dry-run   # 自我改进（不落库）
 ```
 
 `plan_prompt` 会直接进入 Agent 的 system prompt；`synonyms` 会进入检索词扩展。
+
+> **数据口径**：RSI 的 dev/held-out 查询是“帕金森 / 阿尔茨海默病”等主题，仓库自带的 60 人
+> demo 库覆盖不到，`python -m app.rsi --dry-run` 在 demo 上会得到 0%。上面的
+> 8%→25%、12%→38%、4.12→2.75 来自 4.1 万人全量库（按 `scripts/` 自建）；
+> demo 只用于跑通流程，不能复现这些数字。
 
 Agent 级进化需要 `python -m app.rsi_agent --generations 1 --budget-usd 0.6`：
 从失败/高开销轨迹里生成策略补丁，dev 通过率提升或工具调用下降 ≥20% 才晋级，held-out 不退步才采纳。
@@ -318,18 +337,3 @@ python scripts/check_readme.py    # 数字/章节/文件一致性
 ## License
 
 [MIT](LICENSE) · 数据来自 [OpenAlex](https://openalex.org/)（CC0），LLM 使用 [DeepSeek API](https://platform.deepseek.com/)。
-
-
-### LangGraph 版本（可选）
-
-默认 LLM 循环是自研的，便于控制预算、强制收尾和拒答；`app/langgraph_agent.py`
-用 LangGraph 的 `create_react_agent` 提供一份**对照实现**，同一组工具挂到标准框架上。
-
-```bash
-pip install -r requirements-langgraph.txt
-ST_DB=data/snapshot/demo.db python -m app.langgraph_agent "帮我找几位研究哮喘的专家"
-```
-
-classic 路径（`app/agent.py`）本来就用 LangGraph 的 `planner → execute → compose` 图；
-这个文件补的是 **LLM 工具循环** 的图版本。它不进入生产镜像，避免为了演示把
-`langchain-openai` 打进 407MB 的镜像。
