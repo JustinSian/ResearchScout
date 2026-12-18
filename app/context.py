@@ -14,15 +14,18 @@ import json
 import sqlite3
 import time
 
-from app.config import DB_PATH
+from app.config import DB_PATH, STATE_DIR
 from app import tenant
 
 # 会话状态单独放一个小库：主库有后台任务在写（补国家等），
 # 共用会撞 "database is locked"（SSE 里真实踩到过）
-CTX_DB = DB_PATH.parent / "chat_ctx.db"
+CTX_DB = STATE_DIR / "chat_ctx.db"
 
 
 def _ctx_path():
+    from app.eval_scope import directory
+    if directory.get():
+        return directory.get() / "chat_ctx.db"
     tid = tenant.get_current()
     return tenant.db_path(tid).parent / "chat_ctx.db" if tid else CTX_DB
 

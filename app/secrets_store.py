@@ -16,12 +16,12 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SECRETS_PATH = ROOT / "data" / "secrets.json"
+SECRETS_PATH = Path(os.getenv("ST_MODEL_DIR") or ROOT / "data") / "secrets.json"
 KEY = "llm_api_key"
 
 _lock = threading.Lock()
 _cache: dict | None = None
-_cache_mtime: float | None = None
+_cache_mtime: tuple[int, int, int] | None = None
 
 
 def _load_uncached() -> dict:
@@ -35,12 +35,14 @@ def _load_uncached() -> dict:
 def _load() -> dict:
     global _cache, _cache_mtime
     try:
-        mtime = SECRETS_PATH.stat().st_mtime
+        stat = SECRETS_PATH.stat()
+        mtime = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
     except OSError:
         _cache, _cache_mtime = {}, None
         return {}
     with _lock:
-        if _cache is None or _cache_mtime != mtime:
+        # In-place writes on Windows may retain both length and timestamp.
+        if os.name == "nt" or _cache is None or _cache_mtime != mtime:
             _cache = _load_uncached()
             _cache_mtime = mtime
         return _cache
@@ -74,8 +76,5 @@ def _write(data: dict) -> None:
     except Exception:
         pass
     os.replace(tmp, SECRETS_PATH)
-    try:
-        _cache_mtime = SECRETS_PATH.stat().st_mtime
-        _cache = data
-    except OSError:
+    with _lock:
         _cache, _cache_mtime = None, None

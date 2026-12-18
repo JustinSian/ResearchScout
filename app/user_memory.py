@@ -21,13 +21,16 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.config import DB_PATH
+from app.config import DB_PATH, STATE_DIR
 from app import tenant
 
-MEM_DB = Path(os.environ.get("ST_MEM_DB", DB_PATH.parent / "user_mem.db"))
+MEM_DB = Path(os.environ.get("ST_MEM_DB", STATE_DIR / "user_mem.db"))
 
 
 def _mem_path() -> Path:
+    from app.eval_scope import directory
+    if directory.get():
+        return directory.get() / "user_mem.db"
     tid = tenant.get_current()
     return tenant.db_path(tid).parent / "user_mem.db" if tid else MEM_DB
 
@@ -103,7 +106,7 @@ def now_iso(at: datetime | str | None = None) -> str:
     dt = at or datetime.now(timezone.utc)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 # 统一字段名
 def _norm_key(key: str) -> str:
@@ -140,6 +143,38 @@ def add_fact(uid: str, key: str, value: str, *, source: str = "",
     finally:
         conn.close()
 
+def apply_preferences(uid: str, actions: list[dict], source="agent") -> list[str]:
+    """Apply a correction atomically and avoid competing topic/field defaults."""
+    from contextlib import closing
+    if not uid.strip():
+        raise ValueError("缺少用户身份")
+    written = []
+    with closing(connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ts = now_iso()
+        for f in actions:
+            key = _norm_key(f["key"])
+            value = str(f.get("value") or "").strip()
+            if f.get("op") == "expire":
+                conn.execute("UPDATE mem_fact SET valid_to=? WHERE uid=? AND key=? AND valid_to IS NULL",
+                             (ts, uid, key))
+                continue
+            if not key or not value or len(value) > 200:
+                raise ValueError("研究偏好格式错误")
+            if key in ("topic", "field"):
+                conn.execute("""UPDATE mem_fact SET valid_to=? WHERE uid=? AND key IN ('topic','field')
+                             AND key<>? AND valid_to IS NULL""", (ts, uid, key))
+            current = conn.execute(
+                "SELECT value FROM mem_fact WHERE uid=? AND key=? AND valid_to IS NULL", (uid, key)).fetchone()
+            if not current or current[0] != value:
+                conn.execute("UPDATE mem_fact SET valid_to=? WHERE uid=? AND key=? AND valid_to IS NULL",
+                             (ts, uid, key))
+                conn.execute("""INSERT INTO mem_fact(uid,key,value,valid_from,source,confidence,policy_gen,created_at)
+                             VALUES(?,?,?,?,?,1,0,?)""", (uid, key, value, ts, source, ts))
+            written.append(value)
+    return written
+
+
 # 让记忆失效
 def expire(uid: str, key: str, at: str | None = None) -> int:
     conn = connect()
@@ -173,7 +208,7 @@ def facts(uid: str, *, as_of: str | None = None, only_active: bool = True,
                 "ORDER BY key, valid_from", (uid,)).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM mem_fact WHERE uid=? ORDER BY key, valid_from DESC",
+                "SELECT * FROM mem_fact WHERE uid=? ORDER BY valid_from DESC, id DESC",
                 (uid,)).fetchall()
         return [dict(r) for r in rows][: max(1, int(limit))]
     finally:

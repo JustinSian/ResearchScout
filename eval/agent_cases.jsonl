@@ -1,7 +1,7 @@
 {"id": "a-profile", "q": "介绍一下钟南山", "expect": {"must_any": ["钟南山"], "tools_any": ["profile"]}}
 {"id": "a-area", "q": "钟南山的研究方向", "expect": {"must_any": ["呼吸", "Respiratory", "respiratory"], "tools_any": ["research_area", "profile"]}}
 {"id": "a-collab", "q": "谁和钟南山合作过", "expect": {"must_any": ["钟南山"], "tools_any": ["collaborators"]}}
-{"id": "a-facet", "q": "中国的呼吸科专家有哪些", "expect": {"must_any": ["呼吸"], "tools_any": ["find_expert"]}}
+{"id": "a-facet", "q": "中国的呼吸科专家有哪些", "expect": {"must_any": ["呼吸"], "tools_any": ["find_expert"], "items_country_all": ["CN"]}}
 {"id": "a-works", "q": "找 BERT 相关的论文", "expect": {"must_any": ["BERT", "预训练"], "tools_any": ["works"]}}
 {"id": "a-compare", "q": "对比钟南山和李兰娟", "expect": {"must_any": ["钟南山", "李兰娟"], "tools_any": ["compare"]}}
 {"id": "a-cite", "q": "这篇论文引用了谁：Clinical Characteristics of Coronavirus Disease 2019", "expect": {"must_any": ["引用"], "tools_any": ["citations"]}}

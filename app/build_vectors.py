@@ -15,7 +15,8 @@ import argparse
 import json
 import time
 
-import numpy as np
+import hashlib
+from contextlib import closing
 
 from app.db import connect, init_db
 from app.embed import encode, to_blob
@@ -57,31 +58,36 @@ def _work_docs(conn) -> list[tuple[int, str]]:
 
 def build(kind: str = "people", batch: int = 64, log=print) -> dict:
     init_db()
-    conn = connect()
-    conn.execute(SCHEMA)
-    conn.commit()
+    from app.db import set_meta
     kinds = ["people", "works"] if kind == "all" else [kind]
     stats = {}
-    for k in kinds:
-        docs = _person_docs(conn) if k == "people" else _work_docs(conn)
-        log(f"  {k}: {len(docs)} 条待编码")
-        t0 = time.time()
-        conn.execute("DELETE FROM vectors WHERE kind=?", (k,))
-        done = 0
-        for i in range(0, len(docs), batch):
-            chunk = docs[i:i + batch]
-            vecs = encode([d for _id, d in chunk])
-            conn.executemany(
-                "INSERT OR REPLACE INTO vectors(kind,ref_id,dim,vec) VALUES(?,?,?,?)",
-                [(k, rid, int(v.shape[0]), to_blob(v)) for (rid, _t), v in zip(chunk, vecs)])
-            done += len(chunk)
-            if done % 640 == 0:
-                conn.commit()
-                log(f"    {done}/{len(docs)}  {time.time()-t0:.0f}s")
-        conn.commit()
-        stats[k] = {"docs": len(docs), "seconds": round(time.time() - t0, 1)}
-        log(f"  {k} 完成: {stats[k]}")
-    conn.close()
+    with closing(connect()) as conn, conn:
+        conn.execute(SCHEMA)
+        conn.execute("""CREATE TABLE IF NOT EXISTS vector_input (
+                     kind TEXT, ref_id INTEGER, digest TEXT, PRIMARY KEY(kind,ref_id))""")
+        for k in kinds:
+            docs = _person_docs(conn) if k == "people" else _work_docs(conn)
+            t0 = time.time()
+            old = dict(conn.execute("""SELECT i.ref_id,i.digest FROM vector_input i
+                       JOIN vectors v USING(kind,ref_id) WHERE i.kind=? AND v.dim=384""",(k,)))
+            digests = {rid:hashlib.sha256(doc.encode()).hexdigest() for rid,doc in docs}
+            changed = [(rid,text) for rid,text in docs if old.get(rid) != digests[rid]]
+            # Stage new embeddings before replacing any previous index, including on a failed batch.
+            pending = []
+            for i in range(0, len(changed), batch):
+                chunk = changed[i:i + batch]
+                vectors = encode([text for rid,text in chunk])
+                if vectors.shape != (len(chunk), 384):
+                    raise ValueError("编码维度不符")
+                pending.extend((k, rid, 384, to_blob(v)) for (rid, _),v in zip(chunk,vectors))
+            conn.execute("DELETE FROM vector_input WHERE kind=?", (k,))
+            conn.executemany("INSERT INTO vector_input VALUES(?,?,?)",
+                             ((k,rid,d) for rid,d in digests.items()))
+            conn.execute("DELETE FROM vectors WHERE kind=? AND ref_id NOT IN (SELECT ref_id FROM vector_input WHERE kind=?)", (k,k))
+            conn.executemany("INSERT OR REPLACE INTO vectors(kind,ref_id,dim,vec) VALUES(?,?,?,?)",pending)
+            stats[k] = {"docs":len(docs),"encoded":len(pending),"seconds":round(time.time()-t0,2)}
+            log(f"  {k} 完成 {stats[k]}")
+        set_meta(conn,"vector_revision", time.time_ns())
     return stats
 
 

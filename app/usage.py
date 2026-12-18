@@ -1,12 +1,13 @@
 """LLM 用量记账（P1-2）：每次模型调用落一行，供月度预算闸门查询。
 
-表在主库里（多租户时随租户库隔离）。只读库（容器 demo）写入失败会被忽略，
-不影响回答；预算闸门在拿不到用量时按“未超”处理，并在 /usage 标记不可用。
+显式设置 ST_STATE_DIR 后，默认租户的账本独立于主库。租户使用各自的数据库。
 """
 from __future__ import annotations
 
 import os
 import sqlite3
+from pathlib import Path
+from contextlib import closing
 import time
 from contextvars import ContextVar
 from datetime import datetime
@@ -42,14 +43,37 @@ def _ensure(conn: sqlite3.Connection) -> None:
         conn.execute(ddl)
 
 
+def _connect():
+    from app import db, tenant
+    state = os.getenv("ST_STATE_DIR")
+    if state and not tenant.get_current():
+        path = Path(state) / "usage.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        return conn
+    return db.connect()
+
+
+def writable() -> bool:
+    """A read-only database may have the table already. Check an actual write transaction."""
+    try:
+        with closing(_connect()) as conn:
+            _ensure(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE llm_usage SET cost_usd=cost_usd WHERE 0")
+            conn.rollback()
+        return True
+    except (OSError, sqlite3.Error, RuntimeError):
+        return False
+
+
 def record(model: str, prompt_tokens: int, completion_tokens: int, cost_usd: float) -> None:
     global _unavailable
     if not any((prompt_tokens, completion_tokens, cost_usd)):
         return
     try:
-        from app import db
-
-        conn = db.connect()
+        conn = _connect()
         try:
             _ensure(conn)
             conn.execute(
@@ -77,9 +101,7 @@ def month_start(now: float | None = None) -> float:
 def spent(uid: str | None = None, since: float | None = None) -> float:
     """当月累计；uid=None 时返回租户（整库）总计。"""
     try:
-        from app import db
-
-        conn = db.connect()
+        conn = _connect()
         try:
             _ensure(conn)
             sql = "SELECT COALESCE(SUM(cost_usd),0) FROM llm_usage WHERE created_at>=?"
@@ -96,9 +118,7 @@ def spent(uid: str | None = None, since: float | None = None) -> float:
 
 def recent(uid: str = "", limit: int = 50) -> list[dict]:
     try:
-        from app import db
-
-        conn = db.connect()
+        conn = _connect()
         try:
             _ensure(conn)
             sql = ("SELECT uid, model, prompt_tokens, completion_tokens, cost_usd, created_at "

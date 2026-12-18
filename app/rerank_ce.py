@@ -22,14 +22,14 @@ _AVAILABLE: bool | None = None   # None = 未探测
 def _load():
     if _STATE:
         return _STATE["sess"], _STATE["tok"]
-    import onnxruntime as ort
-    from transformers import AutoTokenizer
 
     onnx_path = MODEL_DIR / "model_int8.onnx"
     if not onnx_path.exists():
         onnx_path = MODEL_DIR / "model.onnx"
     if not onnx_path.exists():
         raise FileNotFoundError(f"reranker 模型不存在: {MODEL_DIR}")
+    import onnxruntime as ort
+    from transformers import AutoTokenizer
     so = ort.SessionOptions()
     so.intra_op_num_threads = 1
     so.inter_op_num_threads = 1

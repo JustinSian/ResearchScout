@@ -118,7 +118,7 @@ def _merge(query: str, kb: dict | None, web: dict | None) -> dict:
         return {"answer": "\n".join(parts), "citations": cites, "refused": False,
                 # 多轮收窄按钮（来自 kb agent 的 facet 结果；纯网络结果没有）
                 "refinements": (kb or {}).get("refinements") or []}
-    reason = (kb or {}).get("reason") or "知识库与公开网络都没有找到可回答的内容。"
+    reason = "当前库未找到可靠资料，可以换用作者全名、论文标题或更具体的研究方向。"
     return {"answer": f"资料不足，我不猜。{reason}", "citations": [],
             "refused": True, "reason": reason, "refinements": []}
 
@@ -204,12 +204,16 @@ def run(query: str, force_route: str | None = None, log=print, sid: str = "",
                    if hint else None),
         # 记忆是否真的进了检索（fills 来自 tool_find_expert），便于评测与排查
         "memory_fills": (((kb or {}).get("evidence") or [{}])[0].get("memory") or {}).get("fills") or [],
+        "evidence": (kb or {}).get("evidence") or [],
         "route_reason": d["reason"],
         "kb_refused": bool((kb or {}).get("refused")),
         "web_used": bool(web and web.get("ok")),
         "plan": (kb or {}).get("plan") or [{"tool": "web"}],
         "task_error": task_error,
     })
+    if hint and not merged["memory_fills"]:
+        merged["memory"] = None
+        hint = {}
     # 记忆说明要加在**最终**答案上：kb 拒答走 web 时，agent 那一层加不上
     # 拒答时也要加：用户问"推荐几个专家"却没查到，告诉他"我记得你的方向"体验更好，
     # 也让记忆评测的 note 断言在数据缺口下仍能反映真实行为。
@@ -219,12 +223,6 @@ def run(query: str, force_route: str | None = None, log=print, sid: str = "",
             _n = memory_recall.note(hint)
             if _n and _n not in (merged.get("answer") or ""):
                 merged["answer"] = _n + chr(10) + (merged.get("answer") or "")
-        except Exception:
-            pass
-    if (uid or "").strip():
-        try:
-            from app import memory_recall
-            memory_recall.log_event(uid, sid, query, merged)
         except Exception:
             pass
     return merged

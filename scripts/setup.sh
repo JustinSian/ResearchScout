@@ -52,7 +52,7 @@ fi
 
 echo ""
 echo "== 完成。启动服务 =="
-echo "  ST_DB=data/snapshot/demo.db .venv/bin/uvicorn app.api:app --host 0.0.0.0 --port 8020"
+echo "  .venv/bin/python scripts/demo.py"
 echo "  打开 http://127.0.0.1:8020"
 echo ""
-echo "  下一步：编辑 .env，至少填入 LLM_API_KEY（支持任意 OpenAI 兼容端点）"
+echo "  启用模型问答请按 DEPLOY.md 的原生 Python 方式单独配置。"

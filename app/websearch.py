@@ -31,10 +31,15 @@ _TTL = 300
 
 
 def _key() -> str:
+    if os.getenv("ST_OFFLINE_DEMO") == "1":
+        return ""
     return (os.environ.get("ANYSEARCH_API_KEY") or "").strip()
 
 
 def available() -> bool:
+    from app.eval_scope import directory
+    if directory.get():
+        return False
     return bool(_key())
 
 

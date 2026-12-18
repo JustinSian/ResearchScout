@@ -161,8 +161,21 @@ def _fts_with_relaxation(conn, table: str, join_sql: str, q: str, limit: int,
     为什么要做：`graph neural networks` 在 AND 下只有 5 人命中且都不是"已发布"状态，
     接口就返回空；放宽到 OR 至少给出相关候选，并让上层（Agent）自己决定要不要用。
     """
+    # 中文医学主题常有缩写和全称。两者任一命中即可，保留短语内的词序。
+    aliases = []
+    if re.search(r"[一-龥]", q):
+        from app.expand import clean_topic, ZH2EN
+        from app.subagents import LEX
+        topic = clean_topic(q)
+        aliases = LEX.get(topic) or ([ZH2EN[topic]] if topic in ZH2EN else [])
+        if table == "people_fts":
+            from app.facets import INST_NAME
+            if topic in INST_NAME:
+                aliases = [INST_NAME[topic]]
+        if not aliases and table == "works_fts":
+            aliases = next((LEX[t] for t in sorted(LEX, key=len, reverse=True) if t in q), [])
     for mode in ("and", "or"):
-        fq = _fts_query(q, mode)
+        fq = build_high_expr([[q, *aliases]]) if aliases else _fts_query(q, mode)
         if not fq:
             return []
         sql = (f"SELECT f.rowid AS {id_col}, bm25({table}) AS s FROM {table} f "
@@ -173,19 +186,29 @@ def _fts_with_relaxation(conn, table: str, join_sql: str, q: str, limit: int,
             return []
         if rows:
             return [(int(r[id_col]), -float(r["s"])) for r in rows]
+        if aliases:
+            break
     return []
 
 
 # ---------------- 词面召回 ----------------
 def search_people(q: str, limit: int = 20, status: str | None = "published",
-                  conn: sqlite3.Connection | None = None) -> list[tuple[int, float]]:
+                  conn: sqlite3.Connection | None = None, *, include_expanded: bool = True) -> list[tuple[int, float]]:
     own = conn is None
     conn = conn or connect()
     try:
-        return _fts_with_relaxation(
-            conn, "people_fts", "JOIN people p ON p.pid = f.rowid", q, limit,
-            extra_sql=(" AND p.status = ?" if status else ""),
-            extra_args=((status,) if status else ()), id_col="pid")
+        def hits(table):
+            return _fts_with_relaxation(
+                conn, table, "JOIN people p ON p.pid = f.rowid", q, limit,
+                extra_sql=(" AND p.status = ?" if status else ""),
+                extra_args=((status,) if status else ()), id_col="pid")
+        primary = hits("people_fts")
+        if not include_expanded:
+            return primary
+        extra = hits("people_fts_exp")
+        if not extra or not primary:
+            return primary or extra
+        return sorted(reciprocal_rank_fusion((primary, extra)).items(), key=lambda x: -x[1])[:limit]
     finally:
         if own:
             conn.close()
@@ -196,6 +219,10 @@ def search_works(q: str, limit: int = 20,
     own = conn is None
     conn = conn or connect()
     try:
+        number = re.fullmatch(r"(?:查)?(?:论文|wid|#)?\s*#?\s*([0-9]{1,18})", q.strip(), re.I)
+        if number:
+            wid = int(number[1])
+            return [(wid, 1.0)] if conn.execute("SELECT 1 FROM works WHERE wid=?", (wid,)).fetchone() else []
         return _fts_with_relaxation(conn, "works_fts", "", q, limit, id_col="wid")
     finally:
         if own:
@@ -228,27 +255,33 @@ def distribution_score_fusion(rankings) -> dict[int, float]:
 
 
 # ---------------- 稠密召回 ----------------
-_CACHE: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 
 
 def _load_matrix(kind: str) -> tuple[np.ndarray, np.ndarray]:
     """向量一次读进内存：4814 人 ≈ 7MB，8000 篇 ≈ 12MB。"""
-    if kind in _CACHE:
-        return _CACHE[kind]
+    from app import db, tenant
     conn = connect()
     try:
-        rows = conn.execute("SELECT ref_id, vec FROM vectors WHERE kind=?", (kind,)).fetchall()
+        rev = db.get_meta(conn, "vector_revision", 0)
+        key = (str(db._build_path.get() or tenant.current_db_path(db.DB_PATH)), kind, rev)
+        cached = _CACHE.get(key)
+        if cached is not None and rev:
+            return cached
+        rows = conn.execute("SELECT ref_id, vec FROM vectors WHERE kind=? AND dim=384 AND length(vec)=1536", (kind,)).fetchall()
     finally:
         conn.close()
+    if len(_CACHE) >= 12:
+        _CACHE.pop(next(iter(_CACHE), None), None)
     if not rows:
-        _CACHE[kind] = (np.zeros((0,), dtype=np.int64), np.zeros((0, 384), dtype=np.float32))
-        return _CACHE[kind]
+        _CACHE[key] = (np.zeros((0,), dtype=np.int64), np.zeros((0, 384), dtype=np.float32))
+        return _CACHE[key]
     ids = np.array([int(r["ref_id"]) for r in rows], dtype=np.int64)
     mat = np.vstack([np.frombuffer(r["vec"], dtype=np.float32) for r in rows])
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     mat = mat / np.maximum(norms, 1e-9)
-    _CACHE[kind] = (ids, mat)
-    return _CACHE[kind]
+    _CACHE[key] = (ids, mat)
+    return _CACHE[key]
 
 
 def search_dense(q: str, kind: str = "people", limit: int = 50,
@@ -258,8 +291,21 @@ def search_dense(q: str, kind: str = "people", limit: int = 50,
     ids, mat = _load_matrix(kind)
     if ids.size == 0:
         return []
-    qv = encode_one(q).astype(np.float32)
+    try:
+        qv = encode_one(q).astype(np.float32)
+    except Exception as exc:
+        from app import obs
+        obs.log("vector_encoder_unavailable", error=type(exc).__name__)
+        return []
     sims = mat @ qv
+    if kind == "people":
+        from contextlib import closing
+        with closing(connect()) as database:
+            published = {row[0] for row in database.execute("SELECT pid FROM people WHERE status='published'")}
+        mask = np.array([int(i) in published for i in ids])
+        ids, sims = ids[mask], sims[mask]
+    if not len(ids):
+        return []
     k = min(limit, sims.shape[0])
     top = np.argpartition(-sims, k - 1)[:k]
     top = top[np.argsort(-sims[top])]
@@ -269,11 +315,13 @@ def search_dense(q: str, kind: str = "people", limit: int = 50,
 def search_hybrid(q: str, kind: str = "people", limit: int = 20,
                   fusion: str = "rrf", rrf_k: int = RRF_K,
                   candidates: int = CANDIDATES,
-                  status: str | None = "published") -> list[tuple[int, float]]:
+                  status: str | None = "published", details=None) -> list[tuple[int, float]]:
     """两路召回 + 融合。fusion ∈ {rrf, dbsf}。"""
     lexical = (search_people(q, limit=candidates, status=status) if kind == "people"
                else search_works(q, limit=candidates))  # 关键词全文搜索，适合名称、术语等词面匹配；
     dense = search_dense(q, kind=kind, limit=candidates) # 向量搜索，适合语义相近但用词不同的查询。
+    if details is not None:
+        details.update(lexical=len(lexical), dense=len(dense))
     if not dense:
         return lexical[:limit]
     if not lexical:
@@ -323,6 +371,8 @@ def rerank_with_authority(hits: list[tuple[int, float]], lam: float = 0.2,
 # ---------------- 画像 / 图谱 ----------------
 # 读取一个专家的资料、代表论文和合作者
 def person_profile(pid: int) -> dict | None:
+    from app.coauthorship import collaborators
+
     conn = connect()
     try:
         row = conn.execute("SELECT * FROM people WHERE pid=?", (pid,)).fetchone()
@@ -332,13 +382,14 @@ def person_profile(pid: int) -> dict | None:
             """SELECT w.wid,w.title,w.year,w.cites,w.venue FROM works w
                JOIN work_authors wa ON wa.wid=w.wid
                WHERE wa.pid=? ORDER BY w.cites DESC LIMIT 10""", (pid,)).fetchall()  # 查被引最高的10篇论文
-        collab = conn.execute(
-            """SELECT p.pid,p.name,p.last_inst,e.weight FROM edges e
-               JOIN people p ON p.pid = CASE WHEN e.a=? THEN e.b ELSE e.a END
-               WHERE e.a=? OR e.b=? ORDER BY e.weight DESC LIMIT 10""",     # 查合作最多的10位合作者
-            (pid, pid, pid)).fetchall()
+        collab, _ = collaborators(conn, pid)
+        local = conn.execute(
+            """SELECT count(*),COALESCE(sum(w.cites),0) FROM works w
+               JOIN work_authors wa USING(wid) WHERE wa.pid=?""", (pid,)).fetchone()
         return {
             "pid": row["pid"], "name": row["name"], "orcid": row["orcid"],
+            "openalex_id": row["openalex_id"],
+            "local_works_count": local[0], "local_works_cites": local[1],
             "works_count": row["works_count"], "cited_by_count": row["cited_by_count"],
             "h_index": row["h_index"], "last_inst": row["last_inst"],
             "country": row["country"],
@@ -353,7 +404,7 @@ def person_profile(pid: int) -> dict | None:
             "source_ref": row["source_ref"] if "source_ref" in row.keys() else None,
             "name_zh": row["name_zh"] if "name_zh" in row.keys() else None,
             "works": [dict(w) for w in works],
-            "collaborators": [dict(c) for c in collab],
+            "collaborators": collab,
         }
     finally:
         conn.close()

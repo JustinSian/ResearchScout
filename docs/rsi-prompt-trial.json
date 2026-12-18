@@ -1,0 +1,57 @@
+{
+  "generations": [
+    {
+      "gen": 1,
+      "result": "promoted",
+      "why": "",
+      "dev": 1.0,
+      "held": 1.0
+    }
+  ],
+  "dev": 1.0,
+  "held": 1.0,
+  "spent_usd": 0.0522996,
+  "gen": 0,
+  "seconds": 99.0,
+  "budget_exhausted": false,
+  "runs": [
+    {
+      "candidate": false,
+      "cases": 8,
+      "passed": 7,
+      "steps_mean": 2.75,
+      "failures": [
+        "a-memory-update"
+      ],
+      "cost": 0.013048
+    },
+    {
+      "candidate": false,
+      "cases": 6,
+      "passed": 5,
+      "steps_mean": 2.83,
+      "failures": [
+        "a-compare"
+      ],
+      "cost": 0.012551
+    },
+    {
+      "candidate": true,
+      "cases": 8,
+      "passed": 8,
+      "steps_mean": 1.88,
+      "failures": [],
+      "cost": 0.009654
+    },
+    {
+      "candidate": true,
+      "cases": 6,
+      "passed": 6,
+      "steps_mean": 4.17,
+      "failures": [],
+      "cost": 0.016146
+    }
+  ],
+  "dry_run": true,
+  "deployed": false
+}

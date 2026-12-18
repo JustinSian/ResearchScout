@@ -66,6 +66,7 @@ def test_gate_agent_rules():
     assert gate_agent(0.5, 0.8, dev, None, 0.002, 1.0)[0] is False
     # 成本过高
     assert gate_agent(0.5, 0.8, dev, held, 0.05, 1.0)[0] is False
+    assert not gate_agent(0.5,0.5,dev,{**held,"n":1,"cost_usd":0.04},0.002,1.0)[0]
     # 通过
     ok, why = gate_agent(0.5, 0.5, dev, held, 0.002, 1.0)
     assert ok is True and why == ""

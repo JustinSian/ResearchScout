@@ -53,12 +53,11 @@ def load_cases(path: Path) -> list[dict]:
 
 def evaluate_agent(policy: dict, cases: list[dict], log=print) -> dict:
     """在给定策略下跑 agent_llm，返回通过率与逐条明细。"""
-    prev_policy, prev_gen = rsi.active_policy(), rsi._ACTIVE_GEN
-    rsi._ACTIVE, rsi._ACTIVE_GEN = policy, prev_gen
+    from app import eval_scope
     t0 = time.perf_counter()
     rows = []
     from app import memory_extract, session_memory, user_memory
-    try:
+    with eval_scope.isolated(policy):
         for c in cases:
             uid = f"rsiagent-{c['id']}"
             sid = f"rsiagent-{c['id']}-sid"
@@ -83,8 +82,6 @@ def evaluate_agent(policy: dict, cases: list[dict], log=print) -> dict:
             sc["failed_checks"] = [k for k, v in sc["checks"].items() if not v]
             sc["steps"] = sum(len(r.get("steps") or []) for r in results)
             rows.append(sc)
-    finally:
-        rsi._ACTIVE, rsi._ACTIVE_GEN = prev_policy, prev_gen
     n = len(rows) or 1
     passed = sum(1 for r in rows if r["passed"])
     return {"n": len(rows), "passed": passed, "pass_rate": round(passed / n, 4),
@@ -168,17 +165,18 @@ def gate_agent(parent_dev: float, parent_held: float, dev: dict, held: dict | No
         return False, "缺少 held-out 结果"
     if held["pass_rate"] < parent_held - 0.01:
         return False, f"held-out 退步 {parent_held:.0%}→{held['pass_rate']:.0%}"
-    if not quality_up:
-        return True, "效率型晋级（通过率不降、工具调用减少）"
+    if held.get("n",0) and held.get("cost_usd",0)/held["n"]>0.02:
+        return False, "留出集单题成本过高"
     if cost_per_case > 0.02:
         return False, f"单条成本过高 ${cost_per_case:.4f}"
     if budget_left < 0:
         return False, "预算耗尽"
-    return True, ""
+    return True, "" if quality_up else "效率型晋级（通过率不降、工具调用减少）"
 
 
 # ---------------- 主循环 ----------------
 
+@rsi.bounded_job
 def run(generations: int = 2, budget_usd: float = 1.0, dry_run: bool = False,
         log=print) -> dict:
     dev_cases = load_cases(DEV)
@@ -198,8 +196,9 @@ def run(generations: int = 2, budget_usd: float = 1.0, dry_run: bool = False,
     parent_dev, parent_held = base_dev["pass_rate"], base_held["pass_rate"]
     parent_steps = base_dev["steps_mean"]
     gens = []
-    for gen_no in range(1, max(1, generations) + 1):
-        if spent > budget_usd:
+    start = rsi.last_generation()
+    for gen_no in range(start+1, start+generations+1):
+        if spent >= budget_usd or llm._meter.get()["exhausted"]:
             log("  预算耗尽，停止")
             break
         failures = base_dev["failures"]
@@ -217,20 +216,36 @@ def run(generations: int = 2, budget_usd: float = 1.0, dry_run: bool = False,
             if dev["pass_rate"] >= parent_dev - 0.001:
                 held = evaluate_agent(child, held_cases)
                 spent += held["cost_usd"]
+            spent = max(spent, llm._meter.get()["spent"])
+            if llm._meter.get()["exhausted"]:
+                if not dry_run:
+                    rsi.record(gen_no, cand, "rejected", "评测预算不足",cost=spent)
+                break
             ok, why = gate_agent(parent_dev, parent_held, dev, held,
                                  dev["cost_usd"] / max(dev["n"], 1), budget_usd - spent,
                                  parent_steps)
+            if ok and any(
+                {r["id"] for r in candidate["failures"]} - {r["id"] for r in baseline["failures"]}
+                for candidate,baseline in ((dev,base_dev),(held,base_held))
+            ):
+                ok,why=False,"丢失原本通过的用例"
+            if ok and held["pass_rate"]<=parent_held and held["steps_mean"]>base_held["steps_mean"]:
+                ok,why=False,"留出集没有改善且工具调用增加"
             res = "promoted" if ok else "rejected"
             if ok:
                 parent, parent_dev, parent_held = child, dev["pass_rate"], held["pass_rate"]
                 parent_steps = dev["steps_mean"]
+                base_dev,base_held = dev,held
                 if not dry_run:
-                    rsi._set_active(child, gen_no, dev["pass_rate"], held["pass_rate"], 0.0)
+                    rsi._set_active(child, gen_no, dev["pass_rate"], held["pass_rate"],
+                                    held["cost_usd"]/max(held["n"],1))
             if not dry_run:
                 rsi.record(gen_no, cand, res, why, dev["pass_rate"],
-                           (held or {}).get("pass_rate"), dev["cost_usd"])
+                           (held or {}).get("pass_rate"), dev["cost_usd"]+(held or {}).get("cost_usd",0))
             gens.append({"gen": gen_no, "result": res, "why": why,
                          "dev": dev["pass_rate"], "held": (held or {}).get("pass_rate"),
+                         "dev_steps":dev["steps_mean"],"held_steps":(held or {}).get("steps_mean"),
+                         "held_cost":(held or {}).get("cost_usd"), "dry_run":dry_run,
                          "prompt": cand["plan_prompt"]})
             log(f"  gen {gen_no} {res}: dev {dev['pass_rate']:.0%}"
                 + (f" / held {held['pass_rate']:.0%}" if held else "（未看 held）")

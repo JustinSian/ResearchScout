@@ -37,6 +37,11 @@ def status(uid: str = "") -> dict:
     reasons: list[str] = []
     soft = False
 
+    available = usage.writable() if ub or tb else usage.available()
+    if (ub or tb) and not available:
+        reasons.append("用量账本暂不可写，已暂停付费请求")
+    if ub and not uid:
+        reasons.append("启用个人预算后需要用户身份")
     if ub:
         ratio = user_spent / ub
         if ratio >= 1:
@@ -59,7 +64,7 @@ def status(uid: str = "") -> dict:
         "soft": soft,
         "blocked": bool(reasons),
         "reason": "；".join(reasons),
-        "usage_available": usage.available(),
+        "usage_available": available,
     }
 
 

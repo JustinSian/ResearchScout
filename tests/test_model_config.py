@@ -8,6 +8,12 @@ import pytest
 from app import model_config
 
 
+@pytest.fixture(autouse=True)
+def public_dns(monkeypatch):
+    # Keep URL policy active, but make this unit test independent of machine DNS.
+    monkeypatch.setattr("app.netguard._resolved_ips", lambda host: ["8.8.8.8"])
+
+
 @pytest.fixture()
 def cfg(tmp_path, monkeypatch):
     from app import secrets_store
@@ -18,7 +24,7 @@ def cfg(tmp_path, monkeypatch):
     monkeypatch.setattr(secrets_store, "_cache", None)
     monkeypatch.setattr(secrets_store, "_cache_mtime", None)
     monkeypatch.setattr(llm, "_ENV_LOADED", True)
-    for k in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "LLM_JSON_MODE",
+    for k in ("DEEPSEEK_API_KEY", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "LLM_JSON_MODE",
               "LLM_PRICE_INPUT", "LLM_PRICE_OUTPUT"):
         monkeypatch.delenv(k, raising=False)
     return model_config

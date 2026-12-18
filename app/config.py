@@ -25,9 +25,16 @@ def load_env(path: Path | None = None) -> None:
         os.environ.setdefault(k.strip(), v.strip())
 
 
-load_env()
+if os.environ.get("ST_IGNORE_ENV") != "1":
+    load_env()
 
 DB_PATH = Path(os.environ.get("ST_DB", DATA_DIR / "scholar.db"))
+DEMO_PATH = DATA_DIR / "snapshot" / "demo.db"
+IS_SAMPLE = DB_PATH.resolve() == DEMO_PATH.resolve()
+if IS_SAMPLE:
+    from app.sample import working_copy
+    DB_PATH = working_copy(DB_PATH)
+STATE_DIR = Path(os.environ.get("ST_STATE_DIR") or DB_PATH.parent)
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 # 采集规模

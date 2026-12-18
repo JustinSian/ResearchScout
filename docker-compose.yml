@@ -6,12 +6,12 @@ services:
       - "127.0.0.1:8020:8020"
     environment:
       ST_DB: /app/data/snapshot/demo.db
+      ST_OFFLINE_DEMO: "1"
+      ST_STATE_DIR: /app/state
       ST_MEM_DB: /app/state/user_mem.db
       ST_CHAT_ENGINE: classic
       ST_RERANK_DIR: /app/no-reranker
-    # Keep this FILE-only mount: context.py/session_memory.py place chat_ctx.db
-    # beside ST_DB. A read-only directory mount would break session writes.
-    # ST_MEM_DB is separate; all auxiliary databases stay in the container layer.
+    # Demo state is disposable and stays inside the container.
     volumes:
       - type: bind
         source: ./data/snapshot/demo.db

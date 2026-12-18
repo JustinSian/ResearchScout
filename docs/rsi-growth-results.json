@@ -1,0 +1,329 @@
+{
+  "data": {
+    "before": {
+      "domain": 4,
+      "domain_multi": 4,
+      "field": 11,
+      "field_multi": 9,
+      "subfield": 29,
+      "subfield_multi": 16,
+      "topic": 74,
+      "topic_multi": 28,
+      "tags": 238,
+      "published": 140,
+      "works": 441,
+      "classified": 441,
+      "all_domain": 4,
+      "all_field": 14,
+      "all_subfield": 45,
+      "all_topic": 108
+    },
+    "after": {
+      "domain": 4,
+      "domain_multi": 4,
+      "field": 26,
+      "field_multi": 26,
+      "subfield": 136,
+      "subfield_multi": 95,
+      "topic": 425,
+      "topic_multi": 179,
+      "all_domain": 4,
+      "all_field": 26,
+      "all_subfield": 141,
+      "all_topic": 446,
+      "tags": 660,
+      "published": 328,
+      "works": 2168,
+      "classified": 2168
+    },
+    "minimum_reverified": 6,
+    "snapshot_time": 1797594972,
+    "min_required": 6
+  },
+  "published": 328,
+  "minimum_papers": 6,
+  "before": {
+    "rsi_dev": {
+      "n": 12,
+      "pass_rate": 0.0833,
+      "selected_terms": {},
+      "matched_references": 5,
+      "references": 5,
+      "reference_precision": 1.0,
+      "failed": [
+        "d02",
+        "d03",
+        "d04",
+        "d05",
+        "d06",
+        "d07",
+        "d08",
+        "d09",
+        "d10",
+        "d11",
+        "d12"
+      ],
+      "unsupported": [],
+      "ms": 928.9,
+      "cost_per_case": 0.0
+    },
+    "rsi_heldout": {
+      "n": 8,
+      "pass_rate": 0.125,
+      "selected_terms": {},
+      "matched_references": 5,
+      "references": 5,
+      "reference_precision": 1.0,
+      "failed": [
+        "h02",
+        "h03",
+        "h04",
+        "h05",
+        "h06",
+        "h07",
+        "h08"
+      ],
+      "unsupported": [],
+      "ms": 590.0,
+      "cost_per_case": 0.0
+    },
+    "rsi_perturbed": {
+      "n": 8,
+      "pass_rate": 0.125,
+      "selected_terms": {},
+      "matched_references": 5,
+      "references": 5,
+      "reference_precision": 1.0,
+      "failed": [
+        "p02",
+        "p03",
+        "p04",
+        "p05",
+        "p06",
+        "p07",
+        "p08"
+      ],
+      "unsupported": [],
+      "ms": 729.3,
+      "cost_per_case": 0.0
+    }
+  },
+  "after": {
+    "rsi_dev": {
+      "n": 12,
+      "pass_rate": 1.0,
+      "selected_terms": {
+        "d02": "alzheimer",
+        "d03": "single cell sequencing",
+        "d04": "spatial transcriptomics",
+        "d05": "protein design",
+        "d06": "drug repurposing",
+        "d07": "skin microbiome",
+        "d08": "pathology images",
+        "d09": "diffusion models",
+        "d10": "imitation learning",
+        "d11": "multimodal",
+        "d12": "breast cancer"
+      },
+      "matched_references": 48,
+      "references": 56,
+      "reference_precision": 0.8571,
+      "failed": [],
+      "unsupported": [],
+      "ms": 940.7,
+      "cost_per_case": 0.0
+    },
+    "rsi_heldout": {
+      "n": 8,
+      "pass_rate": 1.0,
+      "selected_terms": {
+        "h02": "alzheimer",
+        "h03": "single cell sequencing",
+        "h04": "spatial transcriptomics",
+        "h05": "protein design",
+        "h06": "drug repurposing",
+        "h07": "skin microbiome",
+        "h08": "pathology images"
+      },
+      "matched_references": 29,
+      "references": 36,
+      "reference_precision": 0.8056,
+      "failed": [],
+      "unsupported": [],
+      "ms": 490.8,
+      "cost_per_case": 0.0
+    },
+    "rsi_perturbed": {
+      "n": 8,
+      "pass_rate": 1.0,
+      "selected_terms": {
+        "p02": "alzheimer",
+        "p03": "single cell sequencing",
+        "p04": "spatial transcriptomics",
+        "p05": "protein design",
+        "p06": "drug repurposing",
+        "p07": "skin microbiome",
+        "p08": "pathology images"
+      },
+      "matched_references": 29,
+      "references": 36,
+      "reference_precision": 0.8056,
+      "failed": [],
+      "unsupported": [],
+      "ms": 616.2,
+      "cost_per_case": 0.0
+    }
+  },
+  "rsi": {
+    "unsupported": {
+      "dev": [],
+      "heldout": []
+    },
+    "skip_reason": "",
+    "perturbed": {
+      "n": 8,
+      "pass_rate": 1.0,
+      "selected_terms": {
+        "p02": "alzheimer",
+        "p03": "single cell sequencing",
+        "p04": "spatial transcriptomics",
+        "p05": "protein design",
+        "p06": "drug repurposing",
+        "p07": "skin microbiome",
+        "p08": "pathology images"
+      },
+      "matched_references": 29,
+      "references": 36,
+      "reference_precision": 0.8056,
+      "failed": [],
+      "unsupported": [],
+      "ms": 592.0,
+      "cost_per_case": 0.0
+    },
+    "dataset_hashes": {
+      "rsi_dev.jsonl": "f455535d4c324fa3",
+      "rsi_heldout.jsonl": "51517daa12e7c6a7",
+      "rsi_perturbed.jsonl": "4d9f46f53e968984"
+    },
+    "promoted": 1,
+    "rejected": 0,
+    "gens": [
+      {
+        "gen": 1,
+        "mutation": {
+          "synonyms": {
+            "阿尔茨海默病": [
+              "alzheimer"
+            ],
+            "单细胞测序": [
+              "single cell sequencing",
+              "single cell RNA sequencing"
+            ],
+            "空间转录组": [
+              "spatial transcriptomics"
+            ],
+            "蛋白质设计": [
+              "protein design"
+            ],
+            "药物重定位": [
+              "drug repurposing"
+            ],
+            "皮肤菌群": [
+              "skin microbiome"
+            ],
+            "病理图像": [
+              "pathology images",
+              "histopathology images"
+            ],
+            "扩散模型": [
+              "diffusion models",
+              "diffusion model"
+            ],
+            "模仿学习": [
+              "imitation learning"
+            ],
+            "多模态": [
+              "multimodal"
+            ],
+            "乳腺癌": [
+              "breast cancer"
+            ]
+          }
+        },
+        "result": "promoted",
+        "reason": "",
+        "dev": 1.0,
+        "held": 1.0
+      }
+    ],
+    "dev_pass": 1.0,
+    "heldout_pass": 1.0,
+    "gen": 1,
+    "spent_usd": 0.0,
+    "budget_exhausted": false
+  },
+  "dictionary_only": {
+    "rsi_dev": 1.0,
+    "rsi_heldout": 1.0,
+    "rsi_perturbed": 1.0
+  },
+  "outside_topics": [
+    {
+      "topic": "量子光学",
+      "before": 5,
+      "after": 5
+    },
+    {
+      "topic": "图神经网络",
+      "before": 2,
+      "after": 2
+    },
+    {
+      "topic": "自动驾驶",
+      "before": 4,
+      "after": 4
+    },
+    {
+      "topic": "强化学习",
+      "before": 5,
+      "after": 5
+    },
+    {
+      "topic": "慢阻肺",
+      "before": 5,
+      "after": 5
+    },
+    {
+      "topic": "计算机视觉",
+      "before": 2,
+      "after": 2
+    }
+  ],
+  "workbench": {
+    "baseline_hits": 1,
+    "with_policy_hits": 12,
+    "uses_policy": 11,
+    "episodes": {
+      "episodes": 12,
+      "topics": 12,
+      "prompted": 0,
+      "verified_reuses": 12,
+      "avg_pids": 4.7,
+      "reused": 12
+    },
+    "identical_rankings": 12,
+    "warm_work_searches": 0,
+    "seed_count": 12,
+    "negative_controls": 2
+  },
+  "checks": {
+    "outside_topics_unchanged": true,
+    "promotion": true,
+    "rollback": true,
+    "restore": true,
+    "cold_vs_warm": true,
+    "cache_used": true,
+    "revision_invalidated": true,
+    "controls_refused": true
+  }
+}

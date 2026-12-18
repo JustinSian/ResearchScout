@@ -1,4 +1,4 @@
-"""ScholarTrust FastAPI 入口：搜索 / 画像 / 图谱 / 复核 / Agent。
+"""ResearchScout FastAPI 入口：搜索 / 画像 / 图谱 / 复核 / Agent。
 
 安全边界（M5 审计后确定）：
 - 读接口公开（这是演示站的卖点）；
@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import hmac
+import hashlib
+from pydantic import BaseModel, Field
 import os
 import time
 from collections import OrderedDict
@@ -49,10 +51,18 @@ from app.search import (build_high_expr, count_work_hits, graph_neighbors, parse
                         person_profile, search_dense, search_hybrid,
                         search_people, search_works)
 
+PUBLIC = os.getenv("ST_PUBLIC") == "1"
+OFFLINE_DEMO = os.getenv("ST_OFFLINE_DEMO") == "1"
+if PUBLIC:
+    required = ("ST_ADMIN_KEY", "ST_READ_KEY", "ST_USER_TOKEN_SECRET")
+    secrets = {os.getenv(k, "").strip() for k in required}
+    if (len(secrets) != len(required) or any(len(x) < 32 for x in secrets)
+            or os.getenv("ST_READ_AUTH") != "1" or not os.getenv("ST_STATE_DIR")):
+        raise RuntimeError("公网模式需要独立强密钥、读鉴权和持久化目录")
 _DOCS = os.environ.get("ST_DOCS_ENABLED", "0") == "1"
 
 app = FastAPI(
-    title="ScholarTrust", version="0.5.0",
+    title="ResearchScout", version="0.5.0",
     description="学术专家知识库 + 可信采集 + Agent（M1–M5）",
     docs_url="/docs" if _DOCS else None,
     redoc_url="/redoc" if _DOCS else None,
@@ -63,20 +73,21 @@ app = FastAPI(
 # 运行时模型配置：文件 > 环境变量 > 默认。启动时应用一次，之后 /model/config 可热改。
 try:
     from app import model_config as _model_cfg
-    _model_cfg.apply(_model_cfg.load())
+    if not OFFLINE_DEMO:
+        _model_cfg.activate()
 except Exception:
     pass
 
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 if WEB_DIR.exists():
-    # 单文件前端，无构建步骤：直接由 FastAPI 托管
+    # 静态前端，无构建步骤：直接由 FastAPI 托管
     app.mount("/ui", StaticFiles(directory=str(WEB_DIR), html=True), name="ui")
 
 
 @app.get("/", include_in_schema=False)
 def index():
-    f = WEB_DIR / "index.html"
+    f = WEB_DIR / "workbench.html"
     if not f.exists():
         raise HTTPException(status_code=404, detail="前端未部署")
     # no-store：前端改版后用户硬刷新前不会用到旧缓存（曾经因此看到白屏）
@@ -97,7 +108,7 @@ def _key_matches(supplied: str | None, expected: str) -> bool:
 _READ_OPEN = {"/", "/health", "/status", "/model/status", "/metrics", "/docs", "/openapi.json", "/redoc"}
 
 # P1-7：这些前缀下的写操作会进审计哈希链。
-AUDIT_PATHS = ("/model/config", "/review/", "/library/", "/memory/fact", "/auth/token", "/tenants")
+AUDIT_PATHS = ("/model/config", "/model/test", "/rsi/", "/review/", "/library/", "/memory/fact", "/auth/token", "/tenants")
 
 
 @app.middleware("http")
@@ -108,7 +119,16 @@ async def read_auth_middleware(request: Request, call_next):
     is_open = (path in _READ_OPEN or path.startswith("/ui")
                or path.startswith("/static"))
     # 管理写操作由 require_key 单独鉴权，不能叠加一把读 key。
-    is_read = getattr(request, "method", "GET") in {"GET", "HEAD"} or path == "/chat"
+    if PUBLIC:
+        if path in {"/ui", "/ui/", "/ui/index.html"}:
+            from fastapi.responses import RedirectResponse
+            return RedirectResponse("/")
+        is_open = path in {"/", "/health", "/ready"} or path.startswith("/ui/")
+        if not is_open and not user_auth.verify(request.headers.get("x-user-token")) and not _valid_admin_key(request.headers.get("x-api-key")):
+            return JSONResponse(status_code=401, content={"detail": "需要有效的用户令牌"})
+        if path.startswith(("/tasks", "/task/", "/trace/", "/vfs", "/feedback/", "/episodes/", "/audit", "/model/", "/metrics", "/review/", "/rsi/", "/skills", "/library/", "/memory/eval", "/tenants", "/health/history")) and not _valid_admin_key(request.headers.get("x-api-key")):
+            return JSONResponse(status_code=403, content={"detail": "仅限管理端"})
+    is_read = getattr(request, "method", "GET") in {"GET", "HEAD"} or path in {"/chat", "/chat/stream"}
     if require and not is_open and is_read:
         if not key:
             return JSONResponse(status_code=503, content={"detail": "读鉴权已开启但未配置 ST_READ_KEY"})
@@ -117,6 +137,22 @@ async def read_auth_middleware(request: Request, call_next):
             return JSONResponse(status_code=401,
                                 content={"detail": "需要 X-API-Key（服务端已开启读鉴权）"})
     return await call_next(request)
+
+
+@app.middleware("http")
+async def browser_headers(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if not path.startswith("/ui/") or path.endswith((".js",".css",".html")):
+        response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    if path in {"/", "/ui/workbench.html"}:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; "
+            "object-src 'none'; form-action 'self'; frame-ancestors 'none'")
+    return response
 
 # 每-IP 令牌桶：保护 /chat 的 LLM 账单不被刷爆（单进程，适合单机/小规模部署）。
 _RATE: OrderedDict[str, tuple[float, float]] = OrderedDict()
@@ -154,7 +190,7 @@ def _rate_key(request: Request | None) -> str:
     token = headers.get("x-user-token")
     uid = user_auth.verify(token)
     if uid:
-        return f"u:{uid}"
+        return f"u:{tenant.get_current()}:{uid}" if tenant.get_current() else f"u:{uid}"
     return f"ip:{_client_ip(request)}"
 
 
@@ -162,9 +198,10 @@ def _quota_gate(uid: str) -> None:
     """P1-2：月度预算硬闸门；soft 只记日志，不拦。"""
     info = quota.check(uid)
     if info.get("blocked"):
-        raise HTTPException(status_code=402, detail=info.get("reason") or "本月预算已用尽")
+        code = 503 if info.get("usage_available") is False else 402
+        raise HTTPException(status_code=code, detail=info.get("reason") or "本月预算已用尽")
     if info.get("soft"):
-        obs.log("quota_soft", uid=uid, user_spent=info.get("user_spent_usd"),
+        obs.log("quota_soft", user_spent=info.get("user_spent_usd"),
                 tenant_spent=info.get("tenant_spent_usd"))
 
 
@@ -213,7 +250,7 @@ async def observability_middleware(request: Request, call_next):
 
 def _valid_admin_key(raw: str | None) -> bool:
     expected = _admin_key()
-    return bool(expected and raw and hmac.compare_digest(str(raw), str(expected)))
+    return _key_matches(raw, expected)
 
 
 @app.middleware("http")
@@ -222,6 +259,8 @@ async def audit_middleware(request: Request, call_next):
     if (request.method in ("POST", "PUT", "PATCH", "DELETE")
             and request.url.path.startswith(AUDIT_PATHS)):
         actor = "admin" if _valid_admin_key(request.headers.get("x-api-key")) else "denied"
+        if request.url.path.startswith("/model/") and _local_model_access(request):
+            actor = "model_operator"
         rid = response.headers.get("X-Request-ID") or obs.current_request_id()
         audit_chain.record(request.url.path, actor=actor, status=response.status_code,
                            request_id=rid)
@@ -264,8 +303,10 @@ def metrics() -> PlainTextResponse:
     return PlainTextResponse(obs.render())
 
 
-def require_key(x_api_key: str | None = Header(default=None)) -> None:
+def require_key(x_api_key: str | None = Header(default=None), request: Request = None) -> None:
     """管理写接口只认 admin；旧 ST_API_KEY 是兼容别名，每次调用重读以支持轮换。"""
+    if request and request.url.path in {"/model/config","/model/test"} and _local_model_access(request):
+        return
     expected = _admin_key()
     if not expected:
         raise HTTPException(status_code=503, detail="服务未配置 ST_ADMIN_KEY，管理写操作已禁用")
@@ -273,34 +314,99 @@ def require_key(x_api_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=403, detail="管理密钥缺失或错误")
 
 
+def _local_model_access(request):
+    secret = os.getenv("ST_MODEL_ACCESS_KEY","")
+    return (not PUBLIC and not OFFLINE_DEMO and len(secret) >= 32 and request.client
+            and request.client.host in {"127.0.0.1","::1"}
+            and request.headers.get("sec-fetch-site") not in {"same-site","cross-site"}
+            and _key_matches(request.headers.get("x-model-key"), secret))
+
+
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "stage": "M1"}
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def readiness():
+    from app import agent_llm
+    from contextlib import closing
+    try:
+        with closing(connect()) as conn:
+            # Read a single snapshot. Expansions live in a separate author index.
+            counts = conn.execute("""SELECT
+                (SELECT count(*) FROM people), (SELECT count(*) FROM works),
+                (SELECT count(*) FROM people_fts) + (SELECT count(*) FROM people_fts_exp),
+                (SELECT count(*) FROM works_fts),
+                NOT EXISTS (SELECT pid FROM people EXCEPT SELECT rowid FROM people_fts
+                            EXCEPT SELECT rowid FROM people_fts_exp),
+                NOT EXISTS (SELECT wid FROM works EXCEPT SELECT rowid FROM works_fts)""").fetchone()
+        ready = all(counts) and counts[:2] == counts[2:4]
+        if agent_llm.enabled() or os.getenv("ST_CHAT_ENGINE") == "llm":
+            ready = ready and agent_llm.enabled() and usage.writable()
+        if PUBLIC:
+            from tempfile import TemporaryFile
+            with TemporaryFile(dir=os.environ["ST_STATE_DIR"]) as probe:
+                probe.write(b"ready")
+                probe.flush()
+    except Exception:
+        ready = False
+    return JSONResponse(status_code=200 if ready else 503,
+                        content={"status": "ready" if ready else "unavailable"})
+
+
+@app.get("/collaboration")
+def collaboration(a: int = Query(gt=0, le=2**63-1), b: int = Query(gt=0, le=2**63-1),
+                  limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
+    from app.coauthorship import shared
+    try:
+        return shared(a, b, limit, offset)
+    except (ValueError, LookupError) as exc:
+        raise HTTPException(404 if isinstance(exc, LookupError) else 422, str(exc)) from exc
 
 
 @app.get("/status")
 def status() -> dict:
     """聚合健康状态：LLM / 重排模型 / 数据库，供前端与运维一眼定位问题。"""
-    from app import llm, model_config
+    from app import llm, model_config, agent_llm, config, discovery
     from app.rerank_ce import available as rerank_available
     out = {
-        "engine": os.environ.get("ST_CHAT_ENGINE") or "classic",
+        "engine": "llm" if agent_llm.enabled() else "classic",
+        "auto_expand": discovery.enabled(),
+        "model_panel": not PUBLIC and not OFFLINE_DEMO and len(os.getenv("ST_MODEL_ACCESS_KEY",""))>=32,
+        "user_tokens": user_auth.enabled(), "public": PUBLIC,
         "llm": {"configured": llm.configured(), "model": llm.model(),
                 "base_url": llm.base_url()},
         "rerank": {"available": rerank_available()},
         "read_auth": os.environ.get("ST_READ_AUTH") == "1",
-        "data": {"demo_db": (WEB_DIR.parent / "data" / "snapshot" / "demo.db").exists()},
+        "data": {"demo_db": config.IS_SAMPLE and not tenant.get_current()},
     }
     try:
-        from app.db import connect, stats as db_stats
-        c = connect()
-        out["data"]["people"] = c.execute("SELECT COUNT(*) FROM people").fetchone()[0]
-        out["data"]["works"] = c.execute("SELECT COUNT(*) FROM works").fetchone()[0]
-        c.close()
-    except Exception:
-        pass
+        from contextlib import closing
+        from app.db import connect, get_meta
+        with closing(connect()) as c:
+            data = out["data"]
+            data["people"] = c.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+            data["works"] = c.execute("SELECT COUNT(*) FROM works").fetchone()[0]
+            data["published"] = c.execute("SELECT COUNT(*) FROM people WHERE status='published'").fetchone()[0]
+            state = get_meta(c,"index_state",{})
+            data["indexed_works"] = state.get("work_rank",0)
+            data["min_signed_papers"] = get_meta(c,"min_signed_papers",0)
+            data["published_with_works"] = c.execute(
+                "SELECT count(*) FROM people p WHERE p.status='published' AND EXISTS "
+                "(SELECT 1 FROM work_authors a WHERE a.pid=p.pid)").fetchone()[0]
+            has_vectors = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors'").fetchone()
+            data["vectors"] = c.execute("SELECT COUNT(*) FROM vectors").fetchone()[0] if has_vectors else 0
+            data["indexes_current"] = bool(state and state.get("revision") == get_meta(c,"library_revision",0)
+                and data["indexed_works"] == data["works"] and state.get("work_cluster")==data["works"]
+                and ("vectors" not in state or state["vectors"]==data["vectors"]==data["works"]+data["published"]))
+    except Exception as exc:
+        obs.log("index_status_failed", error=type(exc).__name__)
     try:
-        out["model_config_source"] = model_config.status().get("source")
+        if not PUBLIC and not OFFLINE_DEMO:
+            out["model_config_source"] = model_config.status().get("source")
+        else:
+            out["llm"].pop("base_url", None)
     except Exception:
         pass
     return out
@@ -321,10 +427,9 @@ def model_set(payload: dict, _: None = Depends(require_key)) -> dict:
     """保存模型配置（写接口）。保存后当前进程立即生效，无需重启。"""
     from app import model_config
     try:
-        cfg = model_config.save(payload)
+        model_config.activate(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    model_config.apply(cfg)
     return {"ok": True, "status": model_config.status()}
 
 
@@ -332,7 +437,10 @@ def model_set(payload: dict, _: None = Depends(require_key)) -> dict:
 def model_test(payload: dict | None = None, _: None = Depends(require_key)) -> dict:
     """用当前/给定配置做一次最小真实调用，并探测工具调用能力。"""
     from app import model_config
-    return model_config.test_connection(payload or {})
+    try:
+        return model_config.test_connection(payload or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.get("/stats")
@@ -349,6 +457,11 @@ def people(q: str = Query("", description="关键词，匹配姓名/主题/机�
            limit: int = 20,
            status: str | None = "published",
            min_works: int = 2) -> dict:
+    if len(q) > 500:
+        raise HTTPException(422, "关键词过长")
+    if PUBLIC and status != "published":
+        raise HTTPException(403, "此接口仅展示已发布的学者")
+    limit = min(100, max(1, limit))
     conn = connect()
     try:
         # 多取一些再按 min_works 过滤：单篇作者占样本 80%，默认不当作"专家"
@@ -409,6 +522,13 @@ def work_detail(wid: int) -> dict:
     st = cit.stats(wid)
     if not st.get("found"):
         raise HTTPException(status_code=404, detail=f"本库没有 wid={wid} 的论文")
+    from contextlib import closing
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT doi,openalex_id FROM works WHERE wid=?", (wid,)).fetchone()
+        st["work"].update(dict(row))
+        st["authors"] = [dict(r) for r in conn.execute(
+            "SELECT p.pid,p.name,p.name_zh FROM people p JOIN work_authors a USING(pid) "
+            "WHERE a.wid=? ORDER BY a.position,p.pid", (wid,))]
     st["cluster"] = cit.cluster_of(wid, limit=8)
     # 桥接检测：这篇论文是否是"去掉后社区断成几块"的胶水
     try:
@@ -483,7 +603,7 @@ def works(q: str = Query("", description="关键词，匹配标题/摘要"),
           limit: int = 20) -> dict:
     conn = connect()
     try:
-        hits = search_works(q, limit=limit, conn=conn)
+        hits = search_works(q, limit=min(max(limit, 1), 100), conn=conn)
         out = []
         for wid, score in hits:
             row = conn.execute(
@@ -520,6 +640,11 @@ def search(q: str = Query(..., description="查询词"),
     topic_high / topic_low 对应 AMiner 的三层权重：high 必含（分组间 AND、组内 OR），
     low 只加分。只有 kind=people 支持；works 会返回 note 说明未生效。
     """
+    if not q.strip() or len(q) > 500:
+        raise HTTPException(422, "请输入有效的关键词")
+    limit = min(100, max(limit, 1))
+    if not (1 <= rrf_k <= 10000):
+        raise HTTPException(422, "rrf_k 超出范围")
     note = ""
     high_groups: list[list[str]] = []
     low_terms: list[str] = []
@@ -539,13 +664,29 @@ def search(q: str = Query(..., description="查询词"),
     pool = faceted or bool(high_groups) or bool(low_terms)
     fetch_n = min(300, max(limit * 6, 60)) if pool else limit
 
+    from app.discovery import _term
+    import re
+    original = q
+    q = _term(q.strip())
+    details = {}
+    if mode == "hybrid" and (re.search("[一-龥]", q) or q.isdigit()):
+        mode = "bm25"
     if mode == "bm25":
         hits = (search_people(q, limit=fetch_n) if kind == "people"
                 else search_works(q, limit=fetch_n))
     elif mode == "dense":
         hits = search_dense(q, kind=kind, limit=fetch_n)
+        if not hits:
+            note = "当前资料库缺少可用的向量结果，请尝试 BM25 关键词检索。"
     else:
-        hits = search_hybrid(q, kind=kind, limit=fetch_n, fusion=fusion, rrf_k=rrf_k)
+        hits = search_hybrid(q, kind=kind, limit=fetch_n, fusion=fusion, rrf_k=rrf_k,
+                             candidates=max(100,fetch_n), details=details)
+        if not details.get("dense"):
+            mode = "bm25"
+            note = "当前没有可用的向量结果，已使用关键词检索。"
+        elif not details.get("lexical"):
+            mode = "dense"
+    q = original
 
     # high：必须命中（分组 AND / 组内 OR）。FTS（名字/概念/机构）∪ 论文标题
     if high_groups and hits:
@@ -555,7 +696,8 @@ def search(q: str = Query(..., description="查询词"),
             conn_h = connect()
             try:
                 allowed_h = {r[0] for r in conn_h.execute(
-                    "SELECT rowid FROM people_fts WHERE people_fts MATCH ?", (expr,))}
+                    """SELECT rowid FROM people_fts WHERE people_fts MATCH ?
+                       UNION SELECT rowid FROM people_fts_exp WHERE people_fts_exp MATCH ?""", (expr, expr))}
             except Exception:
                 allowed_h = set()
             finally:
@@ -629,7 +771,7 @@ def search(q: str = Query(..., description="查询词"),
                 row = conn.execute(
                     "SELECT pid AS id,name,name_zh,last_inst,works_count,cited_by_count,"
                     "confidence,headline,source,country,country_src,topics "
-                    "FROM people WHERE pid=?", (ref_id,)).fetchone()
+                    "FROM people WHERE pid=? AND status='published'", (ref_id,)).fetchone()
             else:
                 row = conn.execute(
                     "SELECT wid AS id,title,year,cites,venue FROM works WHERE wid=?",
@@ -644,7 +786,7 @@ def search(q: str = Query(..., description="查询词"),
                         d["topics_zh"] = []
                 items.append({**d, "score": round(float(score), 6),
                               "low_hits": low_hits.get(int(ref_id), 0)})
-        return {"query": q, "kind": kind, "mode": mode,
+        return {"query": q, "kind": kind, "mode": mode, "recall": details,
                 "fusion": fusion if mode == "hybrid" else None,
                 "sort": sort,
                 "topic_high": high_groups or None,
@@ -702,7 +844,7 @@ def experts(sort: str = Query("cites", pattern="^(cites|works|collab|recent|impa
     return top_experts(sort=sort, topic=topic, inst=inst, source=source,
                        endorse=endorse, country=country, inst_kind=inst_kind,
                        cites_min=cites_min, near=near,
-                       limit=limit, offset=offset, order=order)
+                       limit=min(max(limit, 1), 100), offset=max(0, offset), order=order)
 
 
 @app.post("/task")
@@ -726,8 +868,8 @@ def issue_user_token(uid: str, ttl: int = 604800, tenant_id: str = "",
     if not user_auth.enabled():
         raise HTTPException(status_code=503,
                             detail="未配置 ST_USER_TOKEN_SECRET，用户令牌不可用")
-    if not uid.strip():
-        raise HTTPException(status_code=400, detail="uid 不能为空")
+    if not uid.strip() or len(uid.strip()) > 128:
+        raise HTTPException(status_code=400, detail="uid 需要 1 至 128 个字符")
     if tenant_id and (not tenant.valid(tenant_id) or not tenant.exists(tenant_id)):
         raise HTTPException(status_code=400, detail="tenant_id 不存在或非法")
     return {"uid": uid, "tenant_id": tenant_id or None,
@@ -846,13 +988,20 @@ def rsi_status() -> dict:
 
 @app.post("/rsi/run")
 def rsi_run(payload: dict | None = None, _: None = Depends(require_key)) -> dict:
-    """跑若干代 RSI（写接口）。默认 dry_run=false。"""
+    """Validate limits before entering the single-writer policy job."""
     from app import rsi
     p = payload or {}
-    res = rsi.run(generations=int(p.get("generations") or 3),
-                  budget_usd=float(p.get("budget_usd") or 2.0),
-                  dry_run=bool(p.get("dry_run") or False),
-                  log=lambda *_: None)
+    if set(p) - {"generations","budget_usd","dry_run"} or type(p.get("dry_run",True)) is not bool:
+        raise HTTPException(422,"无效的评测参数")
+    if type(p.get("generations",1)) is not int or type(p.get("budget_usd",0)) not in (int,float):
+        raise HTTPException(422,"请使用数值形式的评测代数和预算")
+    try:
+        res = rsi.run(generations=p.get("generations",1), budget_usd=p.get("budget_usd",0),
+                      dry_run=p.get("dry_run",True), log=lambda *_: None)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    if res.get("error"):
+        raise HTTPException(409,res["error"])
     return {"ok": True, **res}
 
 
@@ -860,7 +1009,9 @@ def rsi_run(payload: dict | None = None, _: None = Depends(require_key)) -> dict
 def rsi_rollback(payload: dict | None = None, _: None = Depends(require_key)) -> dict:
     from app import rsi
     gen = (payload or {}).get("gen")
-    return rsi.rollback(int(gen) if gen is not None else None)
+    if gen is not None and (type(gen) is not int or gen < 0):
+        raise HTTPException(422, "无效的策略版本")
+    return rsi.rollback(gen)
 
 @app.get("/episodes/stats")
 def episodes_stats() -> dict:
@@ -875,7 +1026,7 @@ def episodes_recall(q: str, limit: int = 3) -> dict:
     from app import episodes
     eps = episodes.recall(q, k=min(max(limit, 1), 10))
     return {"query": q, "items": [
-        {"id": e["id"], "query_norm": e["query_norm"], "topic": e["topic"],
+        {"id": e["id"],
          "tools": json.loads(e["tools_json"] or "[]"),
          "pids": json.loads(e["pids_json"] or "[]"),
          "used": e["used_count"]} for e in eps],
@@ -949,8 +1100,8 @@ def skill_detail(name: str) -> dict:
         raise HTTPException(status_code=404, detail="skill not found")
     return s
 
-@app.get("/audit")
-def audit(tid: int = 0, limit: int = 50) -> dict:
+@app.get("/audit/tools")
+def audit(tid: int = 0, limit: int = 50, _: None = Depends(require_key)) -> dict:
     """审计日志：每次工具调用的脱敏参数、状态、耗时、成本。"""
     rows = hooks.audit_rows(tid or None, limit=min(max(limit, 1), 500))
     return {"count": len(rows), "items": rows,
@@ -1096,51 +1247,106 @@ def review_decide(pid: int, decision: str,
 
 
 # ---------------- Agent（LangGraph + 工具 + 引用 + 拒答） ----------------
-def _timed_supervise(q: str, sid: str, uid: str = "") -> dict:
-    """统一入口 + 耗时/来源透出（对标 AMiner 的 source_api_chain：
-    用户应该能知道这个答案走了哪条路、花了多久）。"""
-    import time as _t
+_turn_lock = Lock()
+_active_sessions: set[str] = set()
 
-    from app import qa_cache
-    # 命中缓存：同一问题 + 同用户 + 同记忆状态 + 语料没变，直接返回（省钱省时）
-    hit = qa_cache.get(q, uid)
-    if hit:
-        hit["elapsed_ms"] = 0.0
-        hit["sources"] = ["cache"]
-        return hit
-    t0 = _t.perf_counter()
-    # 默认走 LLM Agent（长短期记忆 + 工具循环）；未配置 key 或 classic 模式时回退
+
+def _timed_supervise(q: str, sid: str, uid: str = "", *, on_step=None, on_should_stop=None):
+    from app import llm
+    # A second tab must not resolve a pronoun against an unfinished answer.
+    if sid:
+        with _turn_lock:
+            if sid in _active_sessions:
+                return {"ok": True, "refused": True, "citations": [], "finish_reason": "busy",
+                        "answer": "当前会话正在处理上一条问题，请稍后再发。"}
+            _active_sessions.add(sid)
+    try:
+        with llm.use_settings():
+            return _execute_turn(q, sid, uid, on_step=on_step, on_should_stop=on_should_stop)
+    finally:
+        if sid:
+            with _turn_lock:
+                _active_sessions.discard(sid)
+
+
+def _execute_turn(q: str, sid: str, uid: str = "", *, on_step=None,
+                     on_should_stop=None, rules_only=False) -> dict:
+    from app import agent_llm, qa_cache, dialogue, discovery
+    usage.set_uid(uid)  # Rebind inside the SSE worker as well as the request thread.
+    started = time.perf_counter()
+    enabled = not rules_only and agent_llm.enabled()
+    # A conversation turn may mutate history. Only cache stateless lookups.
+    cacheable = not sid and not uid and not PUBLIC and not enabled and not discovery.enabled()
+    if cacheable:
+        hit = qa_cache.get(q, uid)
+        if hit:
+            return {**hit, "elapsed_ms": 0, "sources": ["cache"]}
     r = None
     degraded = ""
-    try:
-        from app import agent_llm
-        if not agent_llm.enabled():
-            degraded = "LLM 未配置"
-        else:
-            r = agent_llm.chat(q, uid=uid, sid=sid)
-            if not r.get("ok"):
-                degraded = str(r.get("reason") or r.get("error") or "LLM 调用失败")
-                r = None
-    except Exception as _exc:
-        degraded = f"{type(_exc).__name__}"
-        r = None
+    failed_cost = 0.0
+    if not (on_should_stop and on_should_stop()):
+        query = q
+        remembered = ""
+        if uid and agent_llm._GENERIC_REQ.fullmatch(q):
+            hint = agent_llm.memory_recall.build_hint(uid, q)
+            if hint.get("topic") and not any(hint.get(f) for f in ("country", "preference", "constraint")):
+                remembered = hint["topic"]
+                query = f"找研究{remembered}的专家"
+        if uid and agent_llm._is_disclosure(q):
+            r = agent_llm._ack_disclosure(q, uid, "", agent_llm.memory_extract.extract(q))
+        r = r or agent_llm._memory_answer(q, uid, sid) or agent_llm._clarify(q, uid)
+        r = (r or discovery.answer(query, sid, on_step, on_should_stop) or dialogue.resolve(sid, q)
+             or dialogue.compare_pair(q) or dialogue.lookup(q))
+        if r:
+            r.update(ok=True, engine="classic")
+            if not enabled and os.getenv("ST_CHAT_ENGINE") != "classic":
+                r["degraded"] = "LLM 未配置"
+            if remembered and r.get("finish_reason") not in ("cancelled","timeout"):
+                r["memory"] = {"topic": remembered}
+                r["answer"] = agent_llm.memory_recall.note(hint) + "\n" + r["answer"]
+                r["memory_fills"] = ["topic"]
+    if enabled and r is None:
+        try:
+            r = agent_llm.chat(q, uid=uid, sid=sid, on_step=on_step, allow_discovery=False, persist=False,
+                               on_should_stop=on_should_stop,
+                               deadline_s=float(os.getenv("ST_AGENT_DEADLINE_S", "90")))
+        except Exception as exc:
+            obs.log("model_error", error=type(exc).__name__)
+        if not r or not r.get("ok"):
+            failed_cost = (r or {}).get("cost_usd") or 0
+            degraded = "模型暂不可用，已改用本地检索"
+            r = None
+    elif r is None and os.environ.get("ST_CHAT_ENGINE") != "classic":
+        degraded = "LLM 未配置"
     if r is None:
-        r = supervise(q, sid=sid, uid=uid) if uid else supervise(q, sid=sid)
-        r["engine"] = "classic"
-        # 降级要明示：用户有权知道"这次不是模型答的"
-        r["degraded"] = degraded or "LLM 不可用"
-    r["elapsed_ms"] = round((_t.perf_counter() - t0) * 1000, 1)
-    r.setdefault("engine", "llm" if r.get("steps") else "classic")
-    src = []
-    if r.get("answer") and not r.get("kb_refused"):
-        src.append("kb")
+        if on_should_stop and on_should_stop():
+            return {"ok": True, "answer": "已停止查询。", "finish_reason": "cancelled",
+                    "refused": True, "citations": []}
+        r = supervise(q, sid=sid, uid=uid, log=lambda *_: None) if rules_only else supervise(q, sid=sid, uid=uid)
+        r.update(engine="classic", degraded=degraded, ok=True, cost_usd=failed_cost)
+    r["elapsed_ms"] = round((time.perf_counter()-started)*1000, 1)
+    r.setdefault("finish_reason", "no_evidence" if r.get("refused") else "answer")
+    r["sources"] = (["kb"] if not r.get("kb_refused") and r.get("citations") else [])
     if r.get("fallback"):
-        src.append("web")
-    r["sources"] = src
-    try:
-        qa_cache.put(q, uid, r)
-    except Exception:
-        pass
+        r["sources"].append("web")
+    if r.get("expansion_report", {}).get("attempted"):
+        r["sources"].append("openalex")
+    for ev in r.get("evidence") or []:
+        if ev.get("tool") == "relation" and ev.get("items"):
+            it = ev["items"][0]
+            r["relation"] = {"a": it["a"]["pid"], "b": it["b"]["pid"], "shared": it["shared"]}
+            break
+    if not (on_should_stop and on_should_stop()):
+        if sid:
+            dialogue.record(sid, q, r)
+        agent_llm.record_turn(q, r, uid, sid)
+    r.pop("_route", None)
+    r.pop("_focus", None)
+    if cacheable and r.get("finish_reason") == "answer" and not r.get("fallback"):
+        try:
+            qa_cache.put(q, uid, r)
+        except Exception:
+            obs.log("cache_write_failed")
     obs.record_chat(r)
     return r
 
@@ -1189,219 +1395,138 @@ def feedback_stats() -> dict:
             "recent": recent}
 
 
-@app.post("/chat")
-def chat(q: str = Query(..., description="自然语言问题"),
-         sid: str = Query("", description="会话 id：多轮指代（那这些人呢）靠它找回上一轮结果"),
-         uid: str = Query("", description="用户 id：长期记忆按它隔离；留空则不读写记忆"),
-         request: Request = None) -> dict:
+class Question(BaseModel):
+    q: str = Field(min_length=1, max_length=2000)
+    sid: str = Field(default="", max_length=128)
+    uid: str = Field(default="", max_length=128)
+
+
+def _turn(request, q, sid, uid):
+    if request and request.headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+        raise HTTPException(403, "请从当前工作台提交问题")
     _chat_gate(request)
-    # Supervisor 调度：kb / task / web / hybrid，并仲裁合并
-    uid = _resolve_uid(request, uid)
+    uid = _resolve_uid(request, uid).strip()
+    q, sid = q.strip(), sid.strip()
+    if not q or len(q) > 2000 or max(len(sid), len(uid)) > 128:
+        raise HTTPException(422, "请检查问题和会话长度")
+    if PUBLIC and not uid:
+        raise HTTPException(401, "请先提供用户令牌")
     _quota_gate(uid)
-    return _timed_supervise(q, sid, uid)
+    if sid:
+        # Never use a client-supplied key as a global session ID.
+        sid = hashlib.sha256(json.dumps([tenant.get_current(), uid, sid]).encode()).hexdigest()
+    return q, sid, uid
+
+
+@app.post("/chat")
+def chat(request: Request, body: Question | None = None, q: str = "", sid: str = "",
+         uid: str = "") -> dict:
+    if body:
+        q, sid, uid = body.q, body.sid, body.uid
+    elif PUBLIC:
+        raise HTTPException(400, "请用 JSON 正文提交问题")
+    args = _turn(request, q, sid, uid)
+    if "text/event-stream" in request.headers.get("accept", ""):
+        return _stream(*args)
+    result = _timed_supervise(*args)
+    if PUBLIC:
+        return {key: result[key] for key in (
+            "answer", "refused", "citations", "engine", "cost_usd", "elapsed_ms",
+            "finish_reason", "evidence_strength", "refinements", "relation", "context_label", "degraded",
+            "expansion_report", "policy_term", "episode_reused"
+        ) if key in result} | {"memory": bool(result.get("memory"))}
+    return result
 
 
 @app.get("/chat")
-def chat_get(q: str = Query(..., description="自然语言问题（GET 别名，便于 curl 调试）"),
-             sid: str = Query(""), uid: str = Query(""),
-             request: Request = None) -> dict:
-    _chat_gate(request)
-    uid = _resolve_uid(request, uid)
-    _quota_gate(uid)
-    return _timed_supervise(q, sid, uid)
+def chat_get(q: str, sid: str = "", uid: str = "", request: Request = None) -> dict:
+    if PUBLIC:
+        raise HTTPException(405, "请使用 POST /chat")
+    return _timed_supervise(*_turn(request, q, sid, uid))
 
 
 @app.get("/agent/tools")
 def agent_tools() -> dict:
+    from app.agent_llm import TOOL_SCHEMAS
     from app.config import CE_REFUSE
-    return {"tools": [
-        {"name": "find_expert", "desc": "按研究方向找专家（论文优先 + CE 判相关）"},
-        {"name": "profile", "desc": "专家画像：作品数/被引/主题/代表作"},
-        {"name": "collaborators", "desc": "合作网络（图遍历；检索做不到的）"},
-        {"name": "works", "desc": "检索论文"},
-        {"name": "compare", "desc": "对比 2~3 位专家"},
-    ], "refuse_threshold": CE_REFUSE}
+    return {"tools": [{"name": row["function"]["name"], "desc": row["function"]["description"]}
+                      for row in TOOL_SCHEMAS], "refuse_threshold": CE_REFUSE}
 
 
 @app.get("/chat/welcome")
 def chat_welcome_ep() -> dict:
-    """开场引导：能问什么 + 示例 + 能力边界（纯数据，无模型调用）。"""
     return chat_welcome()
 
+
 @app.get("/chat/stream")
-async def chat_stream(q: str = Query(...), sid: str = Query(""),
-                      uid: str = Query(""), request: Request = None):
-    """SSE：思考叙述 → 逐字回答 → 引用 → 结束。
+async def chat_stream(q: str, sid: str = "", uid: str = "", request: Request = None):
+    if PUBLIC:
+        raise HTTPException(405, "请使用 POST /chat")
+    return _stream(*_turn(request, q, sid, uid))
 
-    没有 LLM，但流式的**形状和行为**与模型一致：先讲思路，再逐步吐字。
-    叙述由 app/narrate.py 模板生成，每条都绑定真实工具结果，不编造。
-    """
-    _chat_gate(request)
-    uid = _resolve_uid(request, uid)
-    _quota_gate(uid)
+
+def _stream(q, sid, uid):
+    """Emit progress immediately, then one validated answer shared by all clients."""
     import asyncio
-    import json as _json
-
+    import threading
     from fastapi.responses import StreamingResponse
 
-    from app import narrate
+    def event(kind, payload):
+        return f"event: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-    def sse(event: str, data: dict) -> str:
-        return f"event: {event}\ndata: {_json.dumps(data, ensure_ascii=False)}\n\n"
+    async def generate():
+        stop = threading.Event()
+        loop = asyncio.get_running_loop()
+        progress = asyncio.Queue()
 
-    async def gen():
-        # 缓存优先：同一问题（同用户/同记忆/同语料）直接返回，省一次完整 Agent
-        from app import qa_cache as _qc
-        _hit = _qc.get(q, uid)
-        if _hit:
-            yield sse("think", {"t": "命中缓存，直接返回上次结果。"})
-            _ans = _hit.get("answer") or ""
-            for _i in range(0, len(_ans), 8):
-                yield sse("token", {"t": _ans[_i:_i + 8]})
-                await asyncio.sleep(0.008)
-            yield sse("citations", {"items": _hit.get("citations") or [],
-                                    "refinements": _hit.get("refinements") or []})
-            yield sse("done", {"citations": len(_hit.get("citations") or []),
-                               "engine": "cache", "cached": True, "streamed": False,
-                               "cost_usd": 0.0, "ms": 0,
-                               "tools": len(_hit.get("steps") or []),
-                               "memory": bool(_hit.get("memory")),
-                               "memory_text": (_hit.get("memory") or "")[:80],
-                               "evidence_strength": _hit.get("evidence_strength") or "",
-                               "degraded": _hit.get("degraded") or "",
-                               "finish_reason": "cached"})
-            return
+        def on_step(step):
+            if not stop.is_set():
+                if step.get("tool") == "openalex" and step.get("stage"):
+                    kind = "local_miss" if step["stage"] == "local_miss" else "expanding"
+                    data = {"stage": step["stage"], "message": step["message"]}
+                else:
+                    kind, data = "step", {k: step.get(k) for k in ("tool", "count", "ms")}
+                loop.call_soon_threadsafe(progress.put_nowait, (kind, data))
 
-        # —— LLM Agent 路径：流式吐"工具步骤 + 最终答案"（真实 LLM，默认） ——
-        from app import agent_llm
-        _llm = False
+        task = asyncio.create_task(asyncio.to_thread(
+            _timed_supervise, q, sid, uid, on_step=on_step, on_should_stop=stop.is_set))
         try:
-            _llm = agent_llm.enabled()
-        except Exception:
-            _llm = False
-        if _llm:
-            yield sse("think", {"t": "正在分析你的问题，准备调用工具…"})
-            import queue as _queue
-            import threading as _thr
-            box = _queue.Queue()
-            holder: dict = {}
-
-            def _cb(step):
-                box.put(("step", step))
-
-            def _cb_delta(piece):
-                box.put(("token", piece))
-
-            def _cb_reset():
-                box.put(("reset", None))
-
-            def _work():
+            yield event("think", {"t": "正在检索并核对库内记录…"})
+            while not task.done() or not progress.empty():
                 try:
-                    holder["r"] = agent_llm.chat(
-                        q, uid=uid, sid=sid, on_step=_cb, on_delta=_cb_delta,
-                        on_reset=_cb_reset, on_should_stop=stop.is_set,
-                        deadline_s=float(os.environ.get("ST_AGENT_DEADLINE_S", "90")))
-                except Exception as _exc:
-                    holder["r"] = {"ok": False, "reason": f"{type(_exc).__name__}: {_exc}"}
-
-            stop = _thr.Event()
-            t = _thr.Thread(target=_work, daemon=True)
-            t.start()
-            streamed = 0
-            try:
-                while t.is_alive() or not box.empty():
-                    try:
-                        kind, payload = box.get_nowait()
-                    except _queue.Empty:
-                        await asyncio.sleep(0.03)
-                        continue
-                    if kind == "step":
-                        yield sse("step", payload)
-                    elif kind == "token":
-                        streamed += len(payload)
-                        yield sse("token", {"t": payload})
-                    elif kind == "reset":
-                        streamed = 0
-                        yield sse("reset", {})
-            finally:
-                # 客户端断开（点"停止"）或正常结束：都让 worker 在下一个检查点收手
-                stop.set()
-                t.join(timeout=1)
-            r = holder.get("r") or {}
-            if not r.get("ok"):
-                yield sse("think", {"t": "LLM 调用失败：" + str(r.get("reason") or r.get("error") or "")})
-                yield sse("done", {"citations": 0})
-                return
-            try:
-                from app import qa_cache as _qc2
-                _qc2.put(q, uid, r)
-            except Exception:
-                pass
-            if r.get("refused"):
-                yield sse("refused", {"reason": r.get("reason") or "", "answer": r.get("answer") or ""})
-            # 公示板：补库结果（补了/没补/为什么）单独发一个事件，前端渲染成面板
-            if r.get("expansion_report"):
-                yield sse("expansion", r["expansion_report"])
-            # 真流式已经吐过字就不重复；只有没流式（补库重试/降级）时才整段补发
+                    kind, step = await asyncio.wait_for(progress.get(), timeout=0.08)
+                except asyncio.TimeoutError:
+                    continue
+                yield event(kind, step)
+            r = await task
             text = r.get("answer") or ""
-            if not streamed and text:
-                for i in range(0, len(text), 6):
-                    yield sse("token", {"t": text[i:i + 6]})
-                    await asyncio.sleep(0.015)
-            yield sse("citations", {"items": r.get("citations") or [],
-                                    "refinements": r.get("refinements") or []})
-            # 成本/耗时/引擎透出：让用户知道这次问了多少钱、花了多久
-            yield sse("done", {"citations": len(r.get("citations") or []),
-                               "engine": r.get("engine") or "llm",
-                               "streamed": bool(streamed),
-                               "cost_usd": round(float(r.get("cost_usd") or 0.0), 6),
-                               "ms": r.get("ms") or 0,
-                               "tools": len(r.get("steps") or []),
-                               "memory": bool(r.get("memory")),
-                               "memory_text": (r.get("memory") or "")[:80],
-                               "evidence_strength": r.get("evidence_strength") or "",
-                               "degraded": r.get("degraded") or "",
-                               "followup": r.get("followup_resolved") or "",
-                               "finish_reason": r.get("finish_reason") or ""})
-            return
+            if r.get("expansion_report"):
+                yield event("expansion", r["expansion_report"])
+            if r.get("refused"):
+                yield event("refused", {"answer": text, "reason": r.get("finish_reason") or "no_evidence"})
+            else:
+                for i in range(0, len(text), 160):
+                    yield event("token", {"t": text[i:i+160]})
+            cites = r.get("citations") or []
+            yield event("citations", {"items": cites, "refinements": r.get("refinements") or []})
+            yield event("done", {"answer": text, "citations": len(cites),
+                        "engine": r.get("engine"), "cached": bool(r.get("cached")),
+                        "ms": r.get("elapsed_ms"), "tools": len(r.get("steps") or r.get("plan") or []),
+                        "memory": bool(r.get("memory")), "memory_text": "",
+                        "refused": bool(r.get("refused")), "degraded": r.get("degraded") or "",
+                        "evidence_strength": r.get("evidence_strength") or "",
+                        "cost_usd": r.get("cost_usd") or 0, "finish_reason": r.get("finish_reason"),
+                        "policy_term": r.get("policy_term"), "episode_reused": bool(r.get("episode_reused")),
+                        "relation": r.get("relation"), "context_label": r.get("context_label")})
+        except Exception as exc:
+            obs.log("stream_error", error=type(exc).__name__)
+            yield event("done", {"finish_reason": "error", "refused": True,
+                                 "answer": "查询中断，请稍后重试。", "citations": 0})
+        finally:
+            stop.set()
+            if not task.done():
+                task.cancel()
 
-        # —— 经典路径（无 LLM 或 classic 模式）——
-        # 先把意图判断出来（快），让用户立刻看到"我开始干活了"
-        from app.agent import plan_node
-        intent = {"compare": "compare_experts", "collaborators": "collaborators",
-                  "relation": "relation", "profile": "expert_dossier",
-                  "research_area": "expert_dossier", "works": "works",
-                  "find_expert": "search"}.get(plan_node({"query": q})["plan"][0]["tool"], "search")
-        yield sse("think", {"t": narrate.opening(q, intent)})
-
-        r = await asyncio.to_thread(supervise, q, sid=sid)
-        if r.get("fallback"):
-            yield sse("think", {"t": "知识库里没有直接证据，我改查公开网络（结果会标注来源，未经本库核验）。"})
-        # supervisor 合并后的结果不一定带 plan（纯网络/澄清路径就没有），要安全取值
-        for p in (r.get("plan") or []):
-            yield sse("think", {"t": narrate.step_narration("执行", p["tool"])})
-        if r["refused"]:
-            yield sse("think", {"t": narrate.closing(True, r.get("reason"))})
-            yield sse("refused", {"reason": r["reason"], "answer": r["answer"]})
-            yield sse("done", {"citations": 0})
-            return
-
-        # 逐字吐字（每 6 个字符一批，约 25ms —— 肉眼可见的"在写"）
-        text = r["answer"]
-        for i in range(0, len(text), 6):
-            yield sse("token", {"t": text[i:i + 6]})
-            await asyncio.sleep(0.025)
-        yield sse("think", {"t": narrate.caveat(intent)})
-        yield sse("citations", {"items": r["citations"],
-                                 "refinements": r.get("refinements") or []})
-        yield sse("think", {"t": narrate.closing(False, citations=len(r["citations"]))})
-        yield sse("done", {"citations": len(r["citations"])})
-
-    return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={
-                                 # 反代/CDN 常见的三种缓冲开关，全关掉
-                                 "Cache-Control": "no-cache, no-store, no-transform",
-                                 "X-Accel-Buffering": "no",
-                                 "Content-Encoding": "identity",
-                                 "Connection": "keep-alive",
-                             })
+    return StreamingResponse(generate(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache, no-store, no-transform",
+                                      "X-Accel-Buffering": "no", "Content-Encoding": "identity"})

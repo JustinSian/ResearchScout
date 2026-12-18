@@ -45,8 +45,14 @@ def decide(pid: int, decision: str, by: str = "reviewer", note: str = "") -> dic
         row = conn.execute("SELECT pid,name,status FROM people WHERE pid=?", (pid,)).fetchone()
         if not row:
             raise KeyError(f"pid {pid} 不存在")
+        from app import quality, db
+        if decision == "accept":
+            floor = quality.minimum(conn)
+            if not quality.eligible(conn,pid,floor):
+                raise ValueError(f"至少需要 {floor} 篇可核实的库内署名论文才能发布")
         new_status = "published" if decision == "accept" else "rejected"
         conn.execute("UPDATE people SET status=? WHERE pid=?", (new_status, pid))
+        db.set_meta(conn,"library_revision",time.time_ns())
         row2 = conn.execute("SELECT cid FROM candidates WHERE payload LIKE ? "
                             "ORDER BY cid DESC LIMIT 1", (f'%"pid": {pid}%',)).fetchone()
         conn.execute(

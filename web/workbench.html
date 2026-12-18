@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>ResearchScout · 学术发现</title>
+    <link rel="stylesheet" href="/ui/workbench.css" />
+    <link rel="icon" href="/ui/mark.svg" />
+    <script type="module" src="/ui/workbench.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <button data-page="home" aria-label="回到首页">
+          <div class="logo">
+            <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+              <g stroke="#006e66" stroke-width="2.7" stroke-linecap="round">
+                <circle cx="15" cy="15" r="12" />
+                <path d="M24 24L32 32" />
+              </g>
+              <path d="M8 18L15 11L21 17" stroke="#167c73" fill="none" stroke-width="1.7" />
+              <g fill="#122e45">
+                <circle cx="8" cy="18" r="2.6" />
+                <circle cx="15" cy="11" r="2.6" />
+                <circle cx="21" cy="17" r="2.6" />
+              </g></svg
+            >ResearchScout
+          </div>
+        </button>
+        <nav aria-label="主导航">
+          <button data-page="home">研究助手</button><button data-page="people">找学者</button>
+          <button data-page="works">查论文</button><button data-page="pairs">合作网络</button>
+        </nav>
+        <div class="row utils">
+          <button id="past" title="历史对话">
+            <svg
+              width="19"
+              height="19"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+            >
+              <path d="M3 5v5h5M3.5 10a9 9 0 1 1 1.5 7M12 6v6l4 2" />
+            </svg>
+            历史
+          </button>
+          <button id="prefs">
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+            >
+              <circle cx="12" cy="7" r="4" />
+              <path d="M4 21v-2a8 6 0 0 1 16 0v2" />
+            </svg>
+            我的记忆
+          </button>
+        </div>
+      </div>
+    </header>
+    <div class="wrap">
+      <section id="welcome">
+        <div class="intro">
+          <h1>从一个问题，找到相关学者和论文</h1>
+          <p>描述你的研究方向，或输入两位学者的名字，核对他们共同发表的论文。</p>
+        </div>
+      </section>
+      <div id="composer">
+        <form id="ask">
+          <svg
+            width="23"
+            height="23"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            aria-hidden="true"
+          >
+            <circle cx="10" cy="10" r="7" />
+            <path d="M15 15l6 6" />
+          </svg>
+          <input
+            required
+            id="query"
+            autocomplete="off"
+            maxlength="2000"
+            placeholder="试试「谁在研究慢阻肺？」"
+            aria-label="输入问题"
+          />
+          <button class="primary" id="send">提问</button>
+          <button id="stop" type="button" hidden>停止</button>
+        </form>
+        <div class="spread statusline">
+          <span id="state" class="mini" role="status"></span><button id="fresh" hidden>＋ 新会话</button>
+        </div>
+      </div>
+      <div id="chatHead" hidden>
+        <h2 id="threadTitle"></h2>
+        <span id="turnCount" class="mini"></span>
+        <button id="export" title="导出整段对话">导出</button>
+      </div>
+      <main id="content"></main>
+      <aside id="evidence" class="sheet" aria-label="本轮来源" hidden>
+        <div class="panelHead">
+          <div class="spread">
+            <h2 id="sourceHeading"></h2>
+            <button id="closeEvidence" aria-expanded="false">展开</button>
+          </div>
+          <p class="mini" id="sourceQuestion"></p>
+        </div>
+        <div id="sourceScroll"><div id="sourceList"></div></div>
+      </aside>
+      <section id="shared" hidden>
+        <div class="grid">
+          <main>
+            <section class="outcome sheet">
+              <div class="basis">
+                <svg
+                  viewBox="0 0 22 22"
+                  width="18"
+                  height="18"
+                  stroke="currentColor"
+                  fill="none"
+                  stroke-width="1.8"
+                  aria-hidden="true"
+                >
+                  <circle cx="11" cy="11" r="9" />
+                  <path d="M6.5 11l3 3 6-6" /></svg
+                >已核对库内署名<button id="how">查看统计依据</button>
+              </div>
+              <h1 id="heading"></h1>
+              <p id="answer"></p>
+              <div class="timeline">
+                <div class="spread">
+                  <h2>历年共著篇数</h2>
+                  <span class="mini">选中年份筛选论文</span>
+                </div>
+                <div id="bars"></div>
+              </div>
+            </section>
+            <section class="results" id="papers">
+              <div class="toolrow">
+                <h2>共同论文<span class="total" id="num" aria-live="polite"></span></h2>
+                <select id="order" class="order" aria-label="论文排序">
+                  <option value="new">最新发表</option>
+                  <option value="old">最早发表</option>
+                  <option value="cites">库内被引最多</option>
+                </select>
+              </div>
+              <div id="filters" class="filters"></div>
+              <div class="sheet" id="library"></div>
+            </section>
+          </main>
+          <aside class="side sheet">
+            <div class="net-top">
+              <h2>共同合作者</h2>
+              <p class="mini">按与两人共同署名的篇数排序</p>
+            </div>
+            <div class="net" id="net"></div>
+            <div id="others"></div>
+            <div class="hint">
+              选择一位合作者，查看三人共同署名的论文。仅展示样本中共同署名最多的四位学者。
+            </div>
+          </aside>
+        </div>
+      </section>
+      <footer>
+        <span id="source"></span
+        ><span
+          ><button id="modelOpen" hidden>模型设置</button> <button id="auth">访问设置</button>　<a id="advanced" href="/ui/index.html"
+            >高级检索与图谱</a
+          ></span
+        >
+      </footer>
+    </div>
+    <div id="error" role="alert" hidden></div>
+    <dialog id="modal" aria-labelledby="mtitle">
+      <div class="spread">
+        <h2 id="mtitle">详情</h2>
+        <button class="close" aria-label="关闭" id="close">×</button>
+      </div>
+      <div id="detail"></div>
+    </dialog>
+  </body>
+</html>

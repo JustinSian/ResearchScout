@@ -101,34 +101,18 @@ def _core_experts(query: str, limit: int = 20) -> list[dict]:
 
 def _exp_experts(query: str, limit: int = 20) -> list[dict]:
     """查自动扩充的独立索引（people_fts_exp），返回与主检索一致的结构。"""
-    import json as _json
-    q = _fts_safe(query)
+    from app.search import _fts_query
+    q = _fts_query(_fts_safe(query), "and")
     if not q:
         return []
-    # FTS5 空格=AND：模型改写成长句（"building science construction …"）时全词都中
-    # 才算命中，影子索引里"building energy"的人就永远查不到。先 AND，没结果再 OR。
-    toks = [t for t in q.split() if t]
-    qs = [q]
-    if len(toks) > 1:
-        qs.append(" OR ".join(toks))
     conn = connect()
-    rows = []
     try:
-        for qq in qs:
-            try:
-                rows = conn.execute(
-                    """SELECT f.rowid AS pid, p.name, p.name_zh, p.country, p.works_count,
-                              p.cited_by_count, p.source, i.name AS inst
-                       FROM people_fts_exp f
-                       JOIN people p ON p.pid = f.rowid
-                       LEFT JOIN institutions i ON i.iid = p.inst_id
-                       WHERE people_fts_exp MATCH ? AND p.status='published'
-                       ORDER BY bm25(people_fts_exp) LIMIT ?""",
-                    (qq, int(limit))).fetchall()
-            except Exception:
-                rows = []
-            if rows:
-                break
+        rows = conn.execute(
+            """SELECT f.rowid AS pid, p.name,p.name_zh,p.country,p.works_count,
+                      p.cited_by_count,p.source,p.last_inst AS inst
+               FROM people_fts_exp f JOIN people p ON p.pid=f.rowid
+               WHERE people_fts_exp MATCH ? AND p.status='published'
+               ORDER BY bm25(people_fts_exp) LIMIT ?""", (q, int(limit))).fetchall()
     finally:
         conn.close()
     out = []
@@ -186,10 +170,8 @@ def _topic_experts(query: str, limit: int = 5) -> list[dict]:
         # 取太少会把高被引专家挤出候选池（实测 50 → 100 后 recall@10 从 61% 到 85%）。
         import os as _os
         _pool = int(_os.environ.get("ST_TOPIC_POOL", "100"))
-        hits = search_people(_fts_safe(query), limit=max(min(_pool, 400), limit))
+        hits = search_people(_fts_safe(query), limit=max(min(_pool, 400), limit), include_expanded=False)
     except Exception:
-        return []
-    if not hits:
         return []
     out = []
     conn = connect()
@@ -197,9 +179,9 @@ def _topic_experts(query: str, limit: int = 5) -> list[dict]:
         for pid, score in hits:      # 先全部取回，排序后再截断（否则等于按 bm25 截断）
             row = conn.execute(
                 """SELECT p.pid, p.name, p.name_zh, p.country, p.works_count,
-                          p.cited_by_count, p.source, p.first_author_works,
-                          i.name AS inst
-                   FROM people p LEFT JOIN institutions i ON i.iid = p.inst_id
+                          p.cited_by_count, p.source, p.first_author_works,p.topics,
+                          p.last_inst AS inst
+                   FROM people p
                    WHERE p.pid=?""", (int(pid),)).fetchone()
             if not row:
                 continue
@@ -207,7 +189,7 @@ def _topic_experts(query: str, limit: int = 5) -> list[dict]:
                         "name_zh": row["name_zh"], "country": row["country"],
                         "inst": row["inst"], "works": row["works_count"],
                         "cites": row["cited_by_count"], "source": row["source"],
-                        "first_author_works": row["first_author_works"],
+                        "first_author_works": row["first_author_works"], "_tags": row["topics"] or "",
                         "topic_score": round(float(score), 4)})
     finally:
         conn.close()
@@ -216,26 +198,11 @@ def _topic_experts(query: str, limit: int = 5) -> list[dict]:
     import re as _re
     kws = [t.lower() for t in _re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]+", _fts_safe(query))
            if len(t) > 3]
-    # 只对**长主题串**（≥3 个实词）过滤：两词概念（"BMPR2"、"quorum sensing"）
-    # 过滤会误杀真实作者（实测 ex-14/ex-32 归零）。
-    if len(kws) >= 3:
-        need = 1   # 放宽到 1 个实词：2 个会把部分真实作者误杀（实测 R@10 -5pt）
-        kept = []
-        for it in out:
-            tags = []
-            try:
-                conn2 = connect()
-                row = conn2.execute("SELECT topics FROM people WHERE pid=?",
-                                    (int(it["pid"]),)).fetchone()
-                conn2.close()
-                import json as _json
-                tags = [str(t).lower() for t in (_json.loads(row["topics"] or "[]") if row else [])]
-            except Exception:
-                tags = []
-            blob = " ".join(tags)
-            if sum(1 for k in kws if k in blob) >= need:
-                kept.append(it)
-        out = kept
+    # An OR fallback matching "optics" alone cannot establish "quantum optics".
+    if len(kws) >= 2:
+        out = [it for it in out if sum(k in (it["_tags"] + " " + it["name"]).lower() for k in kws) >= 2]
+    for it in out:
+        it.pop("_tags", None)
     # 单词概念查询：自动扩充进来的人不参与（它们是为"多词缺口主题"准备的，
     # 混进概念查询会挤掉原有金标作者：实测 R@10 88.7% → 80.2%）
     import os as _os2
@@ -293,7 +260,7 @@ def _topic_experts(query: str, limit: int = 5) -> list[dict]:
     # 被 Podsakoff/Barney 这些管理学大牛占满，而真正的 Komor/Packer 只在影子里）。
     # 影子索引（自动扩充进库的人）：任何主题都合并——_exp_experts 只会对"扩过的主题"
     # 返回非空，且这些人是"专为该主题采进来的"，应排最前（主索引可能被 FTS 塞满无关者）
-    exp = _exp_experts(query, limit=limit)
+    exp = [] if _os2.getenv("ST_EXCLUDE_AUTO_EXPAND") == "1" else _exp_experts(query, limit=limit)
     if exp:
         seen = {int(it["pid"]) for it in out}
         head = [it for it in exp if int(it["pid"]) not in seen]
@@ -369,7 +336,8 @@ def tool_find_expert(query: str, limit: int = 5, sid: str = "",
             parsed["topic"] = ""
             parsed["topic_en"] = []
     # 纯领域名：优先用人物标签排序（CE 结果留作补充），否则高被引专家会被论文结果挤掉
-    if not ctx["inherit"] and _is_concept_query(query):
+    if (not ctx["inherit"] and not any(parsed.get(k) for k in ("country","inst_kind","inst_name","cites_min"))
+            and _is_concept_query(query)):
         concept_items = _topic_experts(query, limit)
         if len(concept_items) >= max(1, limit // 2):
             try:
@@ -408,13 +376,16 @@ def tool_find_expert(query: str, limit: int = 5, sid: str = "",
             return {"tool": "find_expert", "mode": "facet", "memory": _mem,
                     "items": res["items"], "count": res["count"], "total": res["total"],
                     "facets": {k: v for k, v in parsed.items()
-                               if k not in ("notes", "topic_en", "pids") and v},
+                               if k not in ("notes", "topic_en", "pids", "memory_fills", "explicit_keeps", "limit") and v},
                     "inherited": len(parsed.get("pids") or []),
                     "notes": parsed.get("notes") or [],
                     "relaxed": res.get("relaxed", ""),
                     "context": ctx,
                     # 多轮收窄：只提结果里真实存在的选项
                     "refinements": facet_mod.suggest(parsed, res["items"], res["total"])}
+        if ctx["inherit"] or any(parsed.get(k) for k in ("country", "inst_kind", "inst_name", "cites_min")):
+            return {"tool": "find_expert", "mode": "facet", "memory": _mem, "context": ctx,
+                    "items": [], "count": 0, "total": 0, "facets": parsed}
 
     import math
 
@@ -510,9 +481,14 @@ def _resolve_person(pid: int | None, name: str | None) -> dict | None:
                    WHERE lower(name)=lower(?) OR name_zh=? LIMIT 1""",
                 (nm, nm)).fetchone()
             if not row:
-                hits = search_people(nm, limit=1)
-                row = (conn.execute("SELECT pid,name,name_zh,last_inst FROM people WHERE pid=?",
-                                    (hits[0][0],)).fetchone() if hits else None)
+                # 部分姓名只能用于候选检索，避免把仅有一个同姓词的记录当成已确认身份。
+                tokens = set(re.findall(r"\w+", nm.casefold()))
+                for hit, _ in search_people(nm, limit=5, conn=conn):
+                    person = conn.execute("SELECT pid,name,name_zh,last_inst FROM people WHERE pid=?",
+                                          (hit,)).fetchone()
+                    if person and tokens and tokens == set(re.findall(r"\w+", person["name"].casefold())):
+                        row = person
+                        break
         else:
             row = None
         return dict(row) if row else None
@@ -530,10 +506,16 @@ def tool_profile(pid: int | None = None, name: str | None = None) -> dict:
 
 def tool_collaborators(pid: int | None = None, name: str | None = None,
                        depth: int = 1, limit: int = 8) -> dict:
-    """合作网络。M2 证明这类问题检索给不出答案，必须走图。"""
+    """Direct coauthors come from signatures. Extended networks use the graph."""
     p = _resolve_person(pid, name)
     if not p:
         return {"tool": "collaborators", "items": [], "count": 0}
+    if depth == 1:
+        from contextlib import closing
+        from app.coauthorship import collaborators
+        with closing(connect()) as conn:
+            items, count = collaborators(conn, p["pid"], limit)
+        return {"tool": "collaborators", "anchor": p, "items": items, "count": count}
     g = graph_neighbors(int(p["pid"]), depth=depth)
     nodes = [n for n in g["nodes"] if n.get("depth", 0) > 0]
     weights = {}
@@ -560,7 +542,7 @@ def _cite_query(q: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def tool_citations(query: str, limit: int = 5, hops: int = 1) -> dict:
+def tool_citations(query: str = "", limit: int = 5, hops: int = 1, wid: int | None = None) -> dict:
     """引用链：这篇论文引用了谁 / 谁引用了它（对标 AMiner 的 paper/relation）。
 
     只有被引论文也在本库时才能展开标题；库外的引用只保留 openalex id，
@@ -570,7 +552,7 @@ def tool_citations(query: str, limit: int = 5, hops: int = 1) -> dict:
     """
     from app import citations as cit
 
-    w = cit.resolve_work(query)
+    w = cit.resolve_work(str(wid) if wid is not None else query)
     if not w:
         return {"tool": "citations", "items": [], "count": 0,
                 "note": f"库里没找到标题匹配「{query}」的论文"}
@@ -588,8 +570,38 @@ def tool_citations(query: str, limit: int = 5, hops: int = 1) -> dict:
     return {"tool": "citations", "count": 1, "items": [item]}
 
 
-def tool_works(query: str, limit: int = 5) -> dict:
-    hits = search_works(query, limit=limit)  # 搜索论文 返回论文ID和匹配分数的列表
+def tool_works(query: str, limit: int = 5, name: str = "", pid: int | None = None) -> dict:
+    if name or pid:
+        person = _resolve_person(pid, name)
+        if not person:
+            return {"tool": "works", "items": [], "count": 0}
+        name = person.get("name_zh") or person["name"]
+        query = query.replace(person["name"], "")
+        topic = re.sub(r"关于|代表作|代表性|发表过|发表|哪些|论文|文章|作品|最近|最新|请|帮我|查找|推荐|几篇|查|找|有|的|了|相关|研究",
+                       "", query.replace(name, "")).strip(" ？，。?！")
+        conn = connect()
+        try:
+            order = "w.year DESC,w.cites DESC" if re.search("最新|最近", query) else "w.cites DESC,w.year DESC"
+            args = [person["pid"]]
+            where = ""
+            if topic:
+                from app.facets import topic_en
+                terms = topic_en(topic) or [topic]
+                where = " AND (" + " OR ".join("instr(lower(w.title), lower(?))>0" for _ in terms) + ")"
+                args.extend(terms)
+            rows = conn.execute(
+                "SELECT w.wid,w.title,w.year,w.cites,w.venue FROM works w JOIN work_authors a USING(wid)"
+                " WHERE a.pid=?" + where + " ORDER BY " + order + ", w.wid LIMIT ?", (*args, limit))
+            items = [dict(r) for r in rows]
+            return {"tool": "works", "author": name, "items": items, "count": len(items)}
+        finally:
+            conn.close()
+    hits = search_works(query, limit=limit)
+    if not hits and re.search(r"[一-龥]", query):
+        from app.expand import clean_topic, to_english
+        alt = to_english(clean_topic(query))
+        if alt and alt != query:
+            hits = search_works(alt, limit=limit)
     conn = connect()
     try:
         items = []
@@ -623,24 +635,20 @@ def tool_task(query: str) -> dict:
             "report_path": out.get("report_path")}
 
 
-def tool_relation(name_a: str, name_b: str) -> dict:
-    """两位专家之间的关系：直接共著？若有，给共同论文数；否则找最短合作链。"""
-    a = _resolve_person(None, name_a)
-    b = _resolve_person(None, name_b)
-    if not a or not b:
-        return {"tool": "relation", "items": [], "count": 0,
-                "missing": [n for n, p in ((name_a, a), (name_b, b)) if not p]}
-    pa, pb = int(a["pid"]), int(b["pid"])
-    conn = connect()
-    try:
-        edge = conn.execute(
-            """SELECT weight FROM edges WHERE kind='coauthor' AND
-               ((a=? AND b=?) OR (a=? AND b=?))""", (pa, pb, pb, pa)).fetchone()
-    finally:
-        conn.close()
-    if edge:
+def tool_relation(name_a: str = "", name_b: str = "", pid_a: int | None = None,
+                  pid_b: int | None = None) -> dict:
+    """共著数以可展开的库内论文为准，无直接记录时才查间接路径。"""
+    from app.coauthorship import shared
+    a = _resolve_person(pid_a, name_a)
+    b = _resolve_person(pid_b, name_b)
+    if not a or not b or a["pid"] == b["pid"]:
+        return {"tool": "relation", "items": [], "count": 0}
+    pa, pb = a["pid"], b["pid"]
+    match = shared(pa, pb)
+    if match["total"]:
         return {"tool": "relation", "count": 1, "items": [{
-            "a": a, "b": b, "direct": True, "shared": int(edge["weight"])}]}
+            "a": a, "b": b, "direct": True, "shared": match["total"],
+            "papers": [{k: w[k] for k in ("wid","title","year")} for w in match["works"]]}]}
     from app.graph_analytics import shortest_path
     sp = shortest_path(pa, pb, max_depth=4)
     return {"tool": "relation", "count": 1, "items": [{
@@ -698,7 +706,7 @@ def _local_area(pid: int, name: str) -> dict:
                WHERE wa.pid = ?""", (pid,))]
         # 按引用量统计发表场所
         venues = conn.execute(
-            """SELECT w.venue AS v, SUM(w.cites) AS c
+            """SELECT w.venue AS v, COUNT(*) AS c
                FROM work_authors wa JOIN works w ON w.wid = wa.wid
                WHERE wa.pid = ? AND w.venue IS NOT NULL
                GROUP BY w.venue ORDER BY c DESC""", (pid,)).fetchall()
@@ -710,11 +718,11 @@ def _local_area(pid: int, name: str) -> dict:
                 "first_year": None, "last_year": None, "recent": [], "early": [],
                 "top_venues": [], "source": "local", "note": "库内无该专家论文"}
     # 计算h-index和年份
-    cs = sorted(cites, reverse=True)
+    cs = sorted((x or 0 for x in cites), reverse=True)
     h = sum(1 for i, v in enumerate(cs, 1) if v >= i)
     last = int(stat["ly"] or 2026)
     first = int(stat["fy"] or last)
-    top_venues = [v for v, _ in venues if (v or "").strip().lower() not in _VENUE_NOISE][:3]
+    top_venues = [(v,n) for v, n in venues if (v or "").strip().lower() not in _VENUE_NOISE][:3]
     # 估算近期和早期方向
     return {"pid": pid, "name": name, "works": n, "h_index": h,
             "cites": int(stat["cs"] or 0), "first_year": first, "last_year": last,
@@ -736,12 +744,15 @@ def tool_research_area(pid: int | None = None, name: str | None = None) -> dict:
     if not p:
         return {"tool": "research_area", "items": [], "count": 0}
     # 优先读取深度档案
-    d = dossier(int(p["pid"]))
+    from app import config
+    d = None if config.IS_SAMPLE else dossier(int(p["pid"]))
     # 没有档案本地兜底
     if not d:
         # 本地兜底：深档案只覆盖 102 人，其余 47k 人用库内论文现算，
         # 至少给出"研究方向/代表作/期刊/h-index"，而不是"无详情"。
         item = _local_area(int(p["pid"]), (p.get("name_zh") or p.get("name") or ""))
+        profile = person_profile(int(p["pid"]))
+        item["topics"] = (profile or {}).get("topics_zh", [])[:5]
         return {"tool": "research_area", "count": 1 if item.get("works") else 0,
                 "items": [item] if item.get("works") else [],
                 "note": item.get("note") if not item.get("works") else item.get("note")}
@@ -766,22 +777,27 @@ def tool_compare(names: list[str]) -> dict:
         rows = []
         for nm in names[:3]:
             # 通过姓名查
-            hits = search_people(nm, limit=1)
-            if not hits:
+            match = _resolve_person(None, nm)
+            if not match:
                 continue
 
             # 查询专家指标和合作者数量
             r = conn.execute(
-                """SELECT p.pid,p.name,p.name_zh,p.last_inst,p.works_count,p.cited_by_count,
-                          p.topics,(SELECT COUNT(*) FROM edges e
-                                     WHERE e.a=p.pid OR e.b=p.pid) AS collab
-                   FROM people p WHERE p.pid=?""", (hits[0][0],)).fetchone()
+                """SELECT p.pid,p.name,p.name_zh,p.last_inst,p.topics,
+                          (SELECT COUNT(*) FROM work_authors WHERE pid=p.pid) works_count,
+                          COALESCE((SELECT SUM(w.cites) FROM works w JOIN work_authors a USING(wid)
+                                    WHERE a.pid=p.pid),0) cited_by_count,
+                          (SELECT COUNT(DISTINCT b.pid) FROM work_authors a JOIN work_authors b USING(wid)
+                            WHERE a.pid=p.pid AND b.pid<>a.pid) AS collab
+                   FROM people p WHERE p.pid=?""", (match["pid"],)).fetchone()
             if r:
                 # 解析主题并生成中文标签
                 d = dict(r)
                 d["topics"] = json.loads(d["topics"] or "[]")
                 d["topics_zh"] = [label_topic(x) for x in d["topics"]]
                 rows.append(d)
+        if len(rows) < 2 or len({r["pid"] for r in rows}) != len(names[:3]):
+            return {"tool":"compare", "items":[],"count":0,"error":"请核对姓名并指定不同的学者"}
         return {"tool": "compare", "items": rows, "count": len(rows)}
     finally:
         conn.close()
@@ -790,7 +806,7 @@ def tool_compare(names: list[str]) -> dict:
 # ---------------- 规划（确定性规则） ----------------
 _CN_COLLAB = re.compile(r"合作|搭档|同僚|一起写|co-?author|collaborat|works? with|和谁", re.I)
 _CN_PROFILE = re.compile(r"介绍|画像|简历|是谁|背景|profile|who is|about", re.I)
-_CN_WORKS = re.compile(r"论文|文章|著作|paper|publication", re.I)
+_CN_WORKS = re.compile(r"论文|文章|著作|代表作|paper|publication", re.I)
 # 引用链（对标 AMiner 的 paper/relation）：注意要排在 _CN_WORKS 之前判断，
 # 否则"这篇论文引用了谁"会被"论文"抢走
 _CN_CITE = re.compile(r"引用|被引|谁引|citation|cite[sd]?\b|references?\b", re.I)
@@ -802,18 +818,20 @@ _CN_COMPARE = re.compile(r"对比|比较|谁更|差异|区别|compare|versus|vs\
 # "研究方向/专长"类问题：交给档案（dossier），不是找专家
 _CN_AREA = re.compile(r"研究方向|研究领域|方向|领域|专长|擅长|做什么研究|研究什么|学术画像", re.I)
 # "关系/合作"类问题
-_CN_REL = re.compile(r"关系|合作|共著|一起写|同事", re.I)
+_CN_REL = re.compile(r"关系|合作|共著|共同署名|共同发表|共同论文|一起发表|一起写|同事", re.I)
 # 审稿类问题：必须优先于"比较"判断——"谁更适合审…"里含"谁更"，会被误判成比较
 _CN_REVIEW = re.compile(r"审稿|审一篇|审这篇|评审|reviewer|referee", re.I)
 
 
-_KNOWN_CACHE: dict[str, bool] = {}
+_KNOWN_CACHE: dict[tuple, bool] = {}
 
 def _known_person(name: str) -> bool:
     """库里是否真有这个中文名（people.name_zh 或 name），进程内缓存。"""
     # 先查缓存里有没有查过的名字
-    if name in _KNOWN_CACHE:
-        return _KNOWN_CACHE[name]
+    from app import tenant
+    key = (tenant.get_current(), name)
+    if key in _KNOWN_CACHE:
+        return _KNOWN_CACHE[key]
     ok = False
     try:
         from app.db import connect
@@ -827,7 +845,9 @@ def _known_person(name: str) -> bool:
             conn.close()
     except Exception:
         ok = False
-    _KNOWN_CACHE[name] = ok
+    if len(_KNOWN_CACHE) >= 4096:
+        _KNOWN_CACHE.clear()
+    _KNOWN_CACHE[key] = ok
     return ok
 
 
@@ -835,7 +855,7 @@ def extract_names(query: str) -> list[str]:
     """从查询里抽"看起来像人名"的片段。
 
     - 英文：2~4 个首字母大写的词
-    - 中文：先剥掉模板词（介绍/研究/专家…），剩下的 2~4 个连续汉字当人名
+    - 中文：成批查找库内姓名，重叠时优先保留较长的名字
       （否则"介绍一下钟南山"会被当成找专家，然后因为库里的论文是英文而拒答）
     """
     q = (query or "")
@@ -845,16 +865,24 @@ def extract_names(query: str) -> list[str]:
     cands: list[str] = []
     for seg in re.split(r"[\u4e00-\u9fa5]+", q):
         cands += re.findall(r"\b([A-Z][a-zA-Z.'\-]+(?:\s+[A-Z][a-zA-Z.'\-]+){1,3})\b", seg)
-    # 删除中文问题中的模版词
-    stripped = re.sub(r"(找研究|帮我找|查一下|帮我|有哪些人|有哪些|是什么|是谁|介绍一下|一下|"
-                      r"介绍|研究|专家|学者|哪些|什么|方向|领域|相关|合作者|合作|论文|文章|"
-                      r"近五年|近十年|最近五年|最近|近|五年|十年|几年|的研究方向|研究方向|"
-                      r"更适合|适合|谁更|对比|比较|和|与|的|请|查|看)", " ", q)
-    # 找出中文候选并验证
-    zh = re.findall(r"[一-龥]{2,4}", stripped)
-    # 中文候选必须"库里真有这个人"：否则"一起写""带头人""关系"这类残留会被
-    # 当成人名，把"谁和 X 一起写论文"路由成 relation、"介绍某领域"路由成 profile。
-    cands += [c for c in zh if _known_person(c)]
+    # 中文常常不分词，问句里的“是否有”等语气词不应截断姓名。
+    # 仅检查有限长度的开头，避免长问题产生过多 SQL 参数。
+    parts = re.findall(r"[一-龥]{2,}", q[:240])
+    spans = {part[i:i+n] for part in parts for n in (2, 3, 4)
+             for i in range(len(part) - n + 1)}
+    if spans:
+        conn = connect()
+        try:
+            marks = ",".join("?" for _ in spans)
+            found = {r[0] for r in conn.execute(
+                f"SELECT DISTINCT name_zh FROM people WHERE name_zh IN ({marks}) AND status='published'",
+                tuple(spans))}
+        finally:
+            conn.close()
+        if found:
+            names = sorted(found, key=lambda s: (-len(s), s))
+            cands.extend(re.findall("|".join(map(re.escape, names)), q))
+    cands.sort(key=lambda name: q.find(name))
     # 合并去重并做长度检查
     seen, out = set(), []
     for c in cands:
@@ -897,7 +925,8 @@ def _llm_call(q: str, sid: str, hint: dict | None = None) -> dict | None:
         _hk = str(sorted((hint or {}).get("facts", []))) if hint else ""
     except Exception:
         _hk = str(bool(hint))
-    key = (q, sid or "", _hk)
+    from app import tenant
+    key = (tenant.get_current(), q, sid or "", _hk)
     if key in _LLM_PLAN_CACHE:
         return _LLM_PLAN_CACHE[key]
     hint = ""
@@ -969,22 +998,30 @@ def plan_node(state: AgentState) -> dict:
     # "研究方向/专长"：走档案（dossier），这是 M17 之后才有的能力
     elif names and _CN_AREA.search(q) and not _CN_WORKS.search(q):
         plan = [{"tool": "research_area", "args": {"name": names[0]}}]
-    elif len(names) >= 2 and _CN_REL.search(q):
+    elif len(names) >= 2 and (_CN_REL.search(q) or _CN_WORKS.search(q)):
         plan = [{"tool": "relation", "args": {"name_a": names[0], "name_b": names[1]}}]
+    elif (len(names) == 1 and _CN_REL.search(q)
+          and re.search(r"(?:[一-龥A-Za-z]{2,}[和与及、][一-龥A-Za-z]{2,})", q)
+          and not re.search(r"和谁|与谁|谁与|谁和|和哪些|与哪些|和其他|与其他|和什么|与什么|合作者和", q)):
+        # Avoid answering a question about two people with one person's top neighbors.
+        plan = [{"tool": "relation", "args": {"name_a": names[0]}}]
     elif names and _CN_REL.search(q):
         plan = [{"tool": "collaborators", "args": {"name": names[0]}}]
     elif _CN_COLLAB.search(q) and names:
         plan = [{"tool": "collaborators", "args": {"name": names[0]}}]
-    elif _CN_PROFILE.search(q) and names:
+    elif names and (_CN_PROFILE.search(q) or q.strip() == names[0]):
         # 只有抽到了"像人名"的片段才走画像；否则"介绍某个领域"应走找专家
         plan = [{"tool": "profile", "args": {"name": names[0]}}]
     elif _CITE_CHAIN.search(q):
         # 引用链要排在 works 之前：否则"这篇论文引用了谁"会被"论文"抢走
         # "两跳/间接/谁影响了" → 多走一层（仍只走库内边）
         _hops = 2 if re.search(r"两跳|二跳|间接|影响|传播|谁引用过|多跳", q) else 1
-        plan = [{"tool": "citations", "args": {"query": _cite_query(q), "hops": _hops}}]
+        wid = re.search(r"(?:论文|wid|#)\s*#?\s*(\d+)(?![0-9])", q, re.I)
+        plan = [{"tool": "citations", "args": {"query": wid.group(1) if wid else _cite_query(q), "hops": _hops}}]
     elif _CN_WORKS.search(q):
-        plan = [{"tool": "works", "args": {"query": q_en}}]
+        author = next((n for n in names if _known_person(n)), "")
+        args = {"query": q, "name": author} if author else {"query": q_en}
+        plan = [{"tool": "works", "args": args}]
     else:
         # q_en 是"只留拉丁字母"的版本，会把"中国/呼吸/机构是"这些中文条件全删掉。
         # 带结构化条件的查询必须传原文，否则 facet 只看到英文残片（踩过：
@@ -1011,6 +1048,18 @@ def plan_node(state: AgentState) -> dict:
 
 def _run_tool(step: dict) -> dict:
     name, args = step["tool"], dict(step.get("args") or {})
+    from app.coauthorship import candidates
+    for field, pid_field in (("name","pid"), ("name_a","pid_a"), ("name_b","pid_b")):
+        if args.get(field) and not args.get(pid_field):
+            choices = candidates(args[field])
+            if len(choices) > 1:
+                return {"tool": name, "items": [], "choices": choices, "count": 0,
+                        "error": "同名记录，请先按机构或英文名确认作者编号"}
+    if name == "compare":
+        for nm in args.get("names") or []:
+            choices = candidates(nm)
+            if len(choices) > 1:
+                return {"tool": name, "items": [], "choices": choices, "count": 0}
     if name == "find_expert":
         return tool_find_expert(**args)
     if name == "profile":
@@ -1050,13 +1099,18 @@ def compose_node(state: AgentState) -> dict:
     first = ev[0] if ev else {"tool": "none", "items": [], "count": 0}
     tool, items = first.get("tool"), first.get("items") or []
 
+    if first.get("choices"):
+        return {"refused": False, "answer": "有多条同名记录，请用序号选择，例如“第二位”。\n" +
+                "\n".join(f"{i}. {p['name']} · {label_inst(p.get('last_inst')) or '机构未标注'}"
+                          f" · 收录 {p.get('works_count') or 0} 篇 · #{p['pid']}"
+                          for i, p in enumerate(first["choices"], 1)),
+                "citations": [_cite("person", p["pid"], p["name"], {"inst": label_inst(p.get("last_inst"))})
+                              for p in first["choices"]]}
     if not items:
         return {
             "refused": True,
             "reason": f"{tool} 没有返回结果",
-            "answer": ("知识库里没有找到能支撑这个问题的资料。\n"
-                       f"（我尝试的工具：{tool}；如果这是合作关系类问题，"
-                       "请给出具体人名，例如“谁和 Yoshua Bengio 合作过”。）"),
+            "answer": "当前库没有找到匹配记录，请尝试具体的学者姓名、论文标题或英文主题。",
             "citations": [],
         }
 
@@ -1065,42 +1119,50 @@ def compose_node(state: AgentState) -> dict:
         if first.get("mode") == "facet":
             r0 = first
             f = r0.get("facets") or {}
-            label = {"country": "国家", "inst_kind": "机构类型", "inst_name": "机构",
-                     "cites_min": "被引下限", "sort": "排序", "topic": "主题"}
-            # 回显要说人话：国家 CN → 中国，机构类型 hospital → 医院
             from app.facets import COUNTRY_ZH, KIND_ZH
-            zh = {"country": COUNTRY_ZH, "inst_kind": KIND_ZH}
-            nice = {k: (zh.get(k, {}) or {}).get(str(v), v) for k, v in f.items() if v}
-            conds = "、".join(f"{label.get(k, k)}={v}" for k, v in nice.items())
-            head = f"我把它理解成了结构化条件：**{conds or '（无）'}**。"
+            scope = []
+            if f.get("topic"):
+                scope.append(f"研究方向为{f['topic']}")
+            if f.get("country"):
+                scope.append("机构位于" + COUNTRY_ZH.get(f["country"], f["country"]))
+            if f.get("inst_kind"):
+                scope.append("机构类型为" + KIND_ZH.get(f["inst_kind"], f["inst_kind"]))
+            if f.get("inst_name"):
+                scope.append("机构名称含" + f["inst_name"])
+            if f.get("cites_min"):
+                scope.append(f"来源总被引至少 {f['cites_min']:,} 次")
             if r0.get("inherited"):
-                head += f"（在这个问题的上一批 **{r0['inherited']}** 人里筛选）"
-            lines = [head,
-                     f"命中 **{r0.get('total', r0.get('count', 0))}** 人"
-                     + (f"（{r0.get('relaxed')}）" if r0.get("relaxed") else "") + "："]
+                scope.insert(0, f"限定在上一组 {r0['inherited']} 位学者中")
+            requested_count = any(n.startswith("取前") for n in r0.get("notes") or [])
+            visible = r0.get("items", [])[:50 if requested_count else 5]
+            total = r0.get("total") or len(visible)
+            summary = f"库内初筛得到 **{total} 位学者**"
+            if total > len(visible):
+                summary += f"，以下列出其中 {len(visible)} 位"
+            lines = (["，".join(scope) + "。"] if scope else []) + [summary + "。", ""]
             cites = []
-            for i, it in enumerate(r0.get("items", [])[:5], 1):
-                cc = f"{it.get('country')} · " if it.get("country") else ""
-                # works_count 是"样本内"收录篇数，不是全部论文数；
-                # 直接写"N 篇 / 被引 M"会让人以为 3 篇被引 4.9 万，必须标注清楚
-                hit = it.get("topic_hits")
-                lines.append(f"{i}. **{it.get('name_zh') or it.get('name')}** — "
-                             f"{cc}{it.get('inst') or '机构未知'}；"
-                             f"被引 {it.get('cited_by_count', 0):,}"
-                             f"（样本内 {it.get('works_count', 0)} 篇）"
-                             + (f" · 主题命中 {hit}/论文命中 {it.get('work_hits', 0)}" if hit else ""))
-                cites.append(_cite("person", it["pid"], it.get("name_zh") or it.get("name"),
-                                   {"country": it.get("country"), "inst": it.get("inst")}))
-            if r0.get("notes"):
-                lines.append("")
-                lines.append("> 识别依据：" + "；".join(r0["notes"]))
+            for i, it in enumerate(visible, 1):
+                cc = it.get("country")
+                place = COUNTRY_ZH.get(cc, cc) if cc else ""
+                org = label_inst(it.get("inst") or "") or "机构未标注"
+                details = [org]
+                if place and not f.get("country"):
+                    details.append(place)
+                if it.get("cited_by_count") is not None:
+                    details.append(f"来源总被引 {it['cited_by_count']:,} 次")
+                if it.get("work_hits"):
+                    details.append(f"库内 {it['work_hits']} 篇论文标题匹配")
+                name = it.get("name_zh") or it["name"]
+                lines.append(f"{i}. **{name}** · " + " · ".join(details))
+                cites.append(_cite("person", it["pid"], name, {"country": cc, "inst": org}))
             answer = "\n".join(lines)
         else:
             lines = ["找到以下相关专家（按相关度）："]
             cites = []
             for i, it in enumerate(items[:5], 1):
-                lines.append(f"{i}. **{it['name']}** — {it.get('inst') or '机构未知'}；"
-                             f"样本内 {it['works']} 篇 / 被引 {it['cites']:,}")
+                label = f"{it['name_zh']}（{it['name']}）" if it.get("name_zh") else it["name"]
+                lines.append(f"{i}. **{label}** — {it.get('inst') or '机构未知'}；"
+                             f"样本内 {it['works']} 篇 / 来源总被引 {it['cites']:,}")
                 for p in (it.get("passages") or [])[:1]:
                     snippet = (p.get("text") or "")[:110].replace("\n", " ")
                     lines.append(f"   > 证据（{p.get('year')}《{(p.get('title') or '')[:40]}》）：{snippet}…")
@@ -1122,9 +1184,10 @@ def compose_node(state: AgentState) -> dict:
         bn = it["b"].get("name_zh") or it["b"]["name"]
         if it.get("direct"):
             answer = (f"**{an}** 与 **{bn}** 是直接合作者："
-                      f"共同署名 **{it['shared']}** 篇论文。")
+                      f"在当前库中共同署名 **{it['shared']}** 篇论文。")
             cites = [_cite("person", it["a"]["pid"], an),
                      _cite("person", it["b"]["pid"], bn)]
+            cites.extend(_cite("work", w["wid"], w["title"]) for w in it.get("papers", []))
         elif it.get("path"):
             names_zh = []
             conn = connect()
@@ -1135,42 +1198,62 @@ def compose_node(state: AgentState) -> dict:
                     names_zh.append((r["name_zh"] or r["name"]) if r else str(pid))
             finally:
                 conn.close()
-            answer = (f"**{an}** 与 **{bn}** 没有直接共著，"
+            answer = (f"**{an}** 与 **{bn}** 在当前样本中未找到直接共著，"
                       f"但存在 **{it['hops']} 跳**合作链：\n" + " → ".join(names_zh))
             cites = [_cite("person", it["a"]["pid"], an), _cite("person", it["b"]["pid"], bn)]
         else:
             answer = (f"**{an}** 与 **{bn}** 在库内 4 跳内没有连通路径——"
-                      "说明他们不在同一条合作链上（或库内论文覆盖不足）。")
+                      "当前样本覆盖有限，无法推断库外关系。")
             cites = [_cite("person", it["a"]["pid"], an), _cite("person", it["b"]["pid"], bn)]
     elif tool == "profile":
         p = items[0]
         works = p.get("works") or []
-        lines = [f"**{p['name_zh'] or p['name']}**（{p.get('inst_zh') or p.get('last_inst') or '机构未知'}）",
-                 f"- 样本内作品：{p.get('works_count')} 篇；被引 {p.get('cited_by_count', 0):,}",
-                 f"- 研究主题：{'、'.join((p.get('topics_zh') or p.get('topics')) or [])[:80] or '未标注'}"]
+        name = p.get("name_zh") or p["name"]
+        label = f"**{name}**"
+        if p.get("name") and p["name"] != name:
+            label += f"（{p['name']}）"
+        inst = p.get("inst_zh") or p.get("last_inst")
+        topics = (p.get("topics_zh") or p.get("topics") or [])[:5]
+        intro = f"{label}的署名机构为{inst}。" if inst else f"{label}的机构信息暂缺。"
+        if topics:
+            intro += f"研究主题包括{'、'.join(topics)}。"
+        count = p.get("local_works_count", p.get("works_count")) or 0
+        lines = [intro]
+        if p.get("source") == "auto_expand":
+            lines.append(f"从 OpenAlex 自动补充。库内关联 {count:,} 篇作品，这些作品合计被引 "
+                         f"{p.get('local_works_cites') or 0:,} 次。")
+        else:
+            lines.append(f"库内关联 {count:,} 篇作品，来源记录总被引 {p.get('cited_by_count') or 0:,} 次。")
+        if p.get("status") in ("pending", "rejected"):
+            lines.append("这条作者记录尚未通过身份核验，署名可能涉及同名作者。")
         if works:
-            lines.append("- 代表作：")
-            for w in works[:3]:
-                lines.append(f"  - {w.get('year')}《{w.get('title')}》被引 {w.get('cites')}")
+            lines.append("\n**库内高被引论文**")
+            for i, w in enumerate(works[:3], 1):
+                lines.append(f"{i}. {w.get('title')}（{w.get('year') or '年份未知'}，被引 {w.get('cites') or 0:,} 次）")
         answer = "\n".join(lines)
-        cites = [_cite("person", p["pid"], p["name"])] + [
-            _cite("work", w["wid"], (w.get("title") or "")[:60]) for w in works[:3]]
+        cites = [_cite("person", p["pid"], name, {"inst": inst})] + [
+            _cite("work", w["wid"], w.get("title") or "", {"year": w.get("year"), "venue": w.get("venue")})
+            for w in works[:3]]
 
     elif tool == "collaborators":
         anchor = first.get("anchor") or {}
-        lines = [f"与 **{anchor.get('name_zh') or anchor.get('name')}** 合作最多的学者（按共同论文数）："]
-        cites = [_cite("person", anchor.get("pid", 0), anchor.get("name", ""))]
+        anchor_name = anchor.get("name_zh") or anchor.get("name", "")
+        lines = [f"**{anchor_name}**的合作者，按库内共著论文数排序"]
+        cites = [_cite("person", anchor.get("pid", 0), anchor_name, {"inst": label_inst(anchor.get("last_inst"))})]
         for i, n in enumerate(items[:8], 1):
-            lines.append(f"{i}. {n.get('name_zh') or n.get('name')} — {n.get('last_inst') or '机构未知'}；"
-                         f"共同论文 {n.get('weight')} 篇")
-            cites.append(_cite("person", n["pid"], n.get("name", "")))
+            lines.append(f"{i}. **{n.get('name_zh') or n.get('name')}** · 共同论文 {n.get('weight')} 篇"
+                         f" · {label_inst(n.get('last_inst')) or '机构未标注'}")
+            cites.append(_cite("person", n["pid"], n.get("name_zh") or n.get("name", ""),
+                               {"inst": label_inst(n.get("last_inst"))}))
         answer = "\n".join(lines)
 
     elif tool == "research_area":
         it = items[0]
-        lines = [f"**{it['name']}** 的研究方向（基于全量 {it['works']} 篇论文）",
+        lines = [f"**{it['name']}** 的研究方向（基于收录的 {it['works']} 篇论文）",
                  f"- h-index {it['h_index']} / 被引合计 {it['cites']:,} / "
                  f"{it['first_year']}–{it['last_year']}"]
+        if it.get("topics"):
+            lines.append("- 收录主题包括" + "、".join(it["topics"]))
         if it.get("recent"):
             lines.append("- 近五年高频主题：" +
                          "、".join(f"{w}({n})" for w, n in it["recent"]))
@@ -1219,18 +1302,23 @@ def compose_node(state: AgentState) -> dict:
                 lines.append("- 两跳链：本库内没有两跳引用路径（被引论文多指向库外）。")
         answer = "\n".join(lines)
         cites = [_cite("work", it["wid"], it["title"], {"year": it.get("year")})]
+        for row in it.get("refs", []) + it.get("cited_by", []):
+            wid = row.get("ref_wid") or row.get("wid")
+            if wid and row.get("title"):
+                cites.append(_cite("work", wid, row["title"]))
 
     elif tool == "works":
-        lines = ["相关论文："]
+        lines = [(f"**{first['author']}** 的库内论文：" if first.get("author") else "相关论文：")]
         cites = []
         for i, w in enumerate(items[:5], 1):
             lines.append(f"{i}. {w.get('year')}《{w.get('title')}》"
                          f"（{w.get('venue') or '未知来源'}，被引 {w.get('cites')}）")
-            cites.append(_cite("work", w["wid"], (w.get("title") or "")[:60]))
+            cites.append(_cite("work", w["wid"], w.get("title") or "",
+                               {"year":w.get("year"), "venue":w.get("venue")}))
         answer = "\n".join(lines)
 
     elif tool == "compare":
-        lines = ["对比（样本内数据）："]
+        lines = ["按库内关联作品比较，合作者按共同署名去重。"]
         for it in items:
             topics = (it.get("topics_zh") or it.get("topics") or [])[:3]
             lines.append(f"- **{it.get('name_zh') or it['name']}**：{it['works_count']} 篇 / "
@@ -1276,7 +1364,7 @@ def answer(query: str, allow_fallback: bool = True, sid: str = "",
          # 工具的结构化结果（叙述层要用它讲"这一步拿到了什么"）
          "evidence": out.get("evidence") or []}
     # 记忆说明：让用户知道"系统记得你"，但要能看出是记忆而非事实
-    if hint and not r["refused"]:
+    if hint and not r["refused"] and ((r["evidence"] or [{}])[0].get("memory") or {}).get("fills"):
         try:
             from app import memory_recall
             _n = memory_recall.note(hint)
@@ -1320,8 +1408,11 @@ _TOP_CACHE: dict = {"ts": 0.0, "items": []}
 def top_topics(limit: int = 6) -> list[str]:
     """库里专家最多的具体研究方向（用于"推荐几个专家"时的可点建议）。"""
     import time as _t
-    if _TOP_CACHE["items"] and (_t.time() - _TOP_CACHE["ts"]) < 3600:
-        return list(_TOP_CACHE["items"])[:limit]
+    from app import tenant
+    path = str(tenant.current_db_path())
+    cached = _TOP_CACHE.copy()
+    if cached.get("path") == path and cached["items"] and (_t.time() - cached["ts"]) < 3600:
+        return list(cached["items"])[:limit]
     conn = connect()
     try:
         rows = conn.execute(
@@ -1353,5 +1444,5 @@ def top_topics(limit: int = 6) -> list[str]:
         scored.append((n + (200 if " " in t else 0), t))
     scored.sort(reverse=True)
     items = [t for _, t in scored[:40]]
-    _TOP_CACHE.update(ts=_t.time(), items=items)
+    _TOP_CACHE.update(ts=_t.time(), items=items, path=path)
     return items[:limit]

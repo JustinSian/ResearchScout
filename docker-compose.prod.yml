@@ -11,18 +11,30 @@ services:
       - no-new-privileges:true
     env_file: .env
     environment:
+      ST_PUBLIC: "1"
+      ST_READ_AUTH: "1"
+      ST_TRUST_PROXY: "1"
+      ST_STATE_DIR: /app/state
+      ST_MODEL_DIR: /app/state/model
+      ST_STORE_EVENTS: "0"
+      ST_ADMIN_KEY: ${ST_ADMIN_KEY:?Set ST_ADMIN_KEY}
+      ST_READ_KEY: ${ST_READ_KEY:?Set ST_READ_KEY}
+      ST_USER_TOKEN_SECRET: ${ST_USER_TOKEN_SECRET:?Set ST_USER_TOKEN_SECRET}
+      ST_SHARE_EPISODES: "0"
+      ST_AUTO_EXPAND: "0"
+      ST_PLANNER: rules
       ST_DB: /app/data/snapshot/demo.db
       ST_MEM_DB: /app/state/user_mem.db
       ST_RERANK_DIR: /app/no-reranker
     volumes:
-      # 只读挂 demo 库；目录本身可写，SQLite 才能在同目录建 -wal/-shm
+      # 只读演示快照。运行时在临时副本上核对署名。
       - ./data/snapshot/demo.db:/app/data/snapshot/demo.db:ro
       # 记忆库/会话库/审计日志持久化
       - state:/app/state
     expose:
       - "8020"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8020/health', timeout=3).close()"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8020/ready', timeout=3).close()"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -31,6 +43,8 @@ services:
   caddy:
     image: caddy:2
     restart: unless-stopped
+    environment:
+      DOMAIN: ${ST_DOMAIN:?Set the public DNS name}
     ports:
       - "80:80"
       - "443:443"

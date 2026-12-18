@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
+from contextlib import closing
 import sqlite3
 import time
 from pathlib import Path
@@ -17,8 +19,12 @@ from app.migrations import (
 from app import tenant
 
 
+# Maintenance jobs may build derived tables on a private snapshot in their own context.
+_build_path: ContextVar[Path | None] = ContextVar("private_build_path", default=None)
+
+
 def connect() -> sqlite3.Connection:
-    path = tenant.current_db_path(DB_PATH)  # P1-1：租户上下文优先
+    path = _build_path.get() or tenant.current_db_path(DB_PATH)  # P1-1：租户上下文优先
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
@@ -33,7 +39,7 @@ def connect() -> sqlite3.Connection:
 def init_db() -> None:
     """写入型入口（采集/构建脚本）：建基线并补列，可安全重复调用。"""
     sql = SCHEMA_PATH.read_text(encoding="utf-8")
-    with connect() as conn:
+    with closing(connect()) as conn, conn:
         migrate(conn)
         conn.executescript(sql)
         set_user_version(conn, CURRENT_VERSION)
@@ -157,16 +163,30 @@ def upsert_institution(conn: sqlite3.Connection, inst: dict) -> int | None:
     return int(row["iid"]) if row else None
 
 
+def index_person(conn: sqlite3.Connection, pid: int) -> None:
+    """An author belongs to exactly one search index, including after enrichment."""
+    row = conn.execute("SELECT name,name_zh,topics,last_inst,source FROM people WHERE pid=?", (pid,)).fetchone()
+    for table in ("people_fts", "people_fts_exp"):
+        conn.execute(f"DELETE FROM {table} WHERE rowid=?", (pid,))
+    if row:
+        table = "people_fts_exp" if row["source"] == "auto_expand" else "people_fts"
+        conn.execute(f"INSERT INTO {table}(rowid,name,topics,inst) VALUES(?,?,?,?)",
+                     (pid, " ".join(filter(None, (row["name"], row["name_zh"]))),
+                      " ".join(json.loads(row["topics"] or "[]")), row["last_inst"] or ""))
+
+
 def rebuild_fts(conn: sqlite3.Connection) -> None:
     """全量重建 FTS（contentless 表只能手动维护）。"""
     conn.execute("DELETE FROM people_fts")
+    conn.execute("DELETE FROM people_fts_exp")
     conn.execute("DELETE FROM works_fts")
     rows: Iterable[sqlite3.Row] = conn.execute(
-        "SELECT pid,name,topics,last_inst FROM people")
+        "SELECT pid,name,name_zh,topics,last_inst,source FROM people")
     for r in rows:
         topics = " ".join(json.loads(r["topics"] or "[]"))
-        conn.execute("INSERT INTO people_fts(rowid,name,topics,inst) VALUES(?,?,?,?)",
-                     (r["pid"], r["name"], topics, r["last_inst"] or ""))
+        table = "people_fts_exp" if r["source"] == "auto_expand" else "people_fts"
+        conn.execute(f"INSERT INTO {table}(rowid,name,topics,inst) VALUES(?,?,?,?)",
+                     (r["pid"], " ".join(filter(None, (r["name"], r["name_zh"]))), topics, r["last_inst"] or ""))
     for w in conn.execute("SELECT wid,title,abstract FROM works"):
         conn.execute("INSERT INTO works_fts(rowid,title,abstract) VALUES(?,?,?)",
                      (w["wid"], w["title"] or "", w["abstract"] or ""))

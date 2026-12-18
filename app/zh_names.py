@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import json
 
 from app.db import connect, init_db
 
@@ -57,13 +56,8 @@ def _norm(s: str) -> str:
 
 
 def _fts_update(conn, pid: int) -> None:
-    r = conn.execute("SELECT name,name_zh,topics,last_inst FROM people WHERE pid=?", (pid,)).fetchone()
-    if not r:
-        return
-    conn.execute("DELETE FROM people_fts WHERE rowid=?", (pid,))
-    conn.execute("INSERT INTO people_fts(rowid,name,topics,inst) VALUES(?,?,?,?)",
-                 (pid, f'{r["name"]} {r["name_zh"] or ""}'.strip(),
-                  " ".join(json.loads(r["topics"] or "[]")), r["last_inst"] or ""))
+    from app.db import index_person
+    index_person(conn, pid)
 
 
 def apply(log=print) -> dict:

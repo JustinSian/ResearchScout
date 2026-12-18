@@ -11,7 +11,15 @@ venv
 .coverage
 htmlcov
 tests
-eval
+eval/*
+!eval/agent_cases.jsonl
+!eval/agent_hard.jsonl
+!eval/agent_dev.jsonl
+!eval/agent_heldout.jsonl
+!eval/memory.jsonl
+!eval/rsi_dev.jsonl
+!eval/rsi_heldout.jsonl
+!eval/rsi_perturbed.jsonl
 docs
 logs
 models
@@ -30,3 +38,5 @@ data/snapshot/*
 *.db-*
 **/*.db-*
 !data/snapshot/demo.db
+
+state/

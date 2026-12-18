@@ -24,6 +24,10 @@ _ZH_STOP = set("的 了 和 与 或 是 在 有 对 这 那 一个 一篇 关于
 # 为什么必须映射：语料是英文（OpenAlex），中文主题词在 FTS 里命中率极低。
 # 只收本领域高频词，宁可漏也不要乱扩。
 LEX = {
+    "免疫学": ["immunology"],
+    "新冠": ["covid-19", "sars-cov-2"],
+    "冠心病": ["coronary heart disease", "coronary artery disease"],
+    "流行病学": ["epidemiology"],
     "肺癌": ["lung cancer", "nsclc"],
     "肝癌": ["liver cancer", "hepatocellular"],
     "肝移植": ["liver transplantation"],

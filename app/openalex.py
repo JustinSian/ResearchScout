@@ -24,7 +24,8 @@ UA = f"ScholarTrust/0.1 (mailto:{MAILTO})"
 # 必须先加载 .env：否则 ST_OPENALEX_KEY 读不到（曾因此以为"没配置 key"）。
 from app.config import load_env
 
-load_env()
+if os.getenv("ST_IGNORE_ENV") != "1":
+    load_env()
 API_KEY = (os.environ.get("ST_OPENALEX_KEY") or "").strip()
 _KEY_ACTIVE = bool(API_KEY)
 

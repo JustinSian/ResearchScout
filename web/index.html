@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ScholarTrust · 学术专家知识库</title>
+<title>ResearchScout · 高级检索与图谱</title>
 <style>
   :root{
     --bg:#070b12; --panel:#0f1725; --panel2:#0b121c; --line:#1e2c44;
@@ -136,6 +136,8 @@
     header{flex-wrap:wrap;gap:6px}
     nav button{padding:4px 8px;font-size:12px}
   }
+nav{overflow-x:auto}nav button{white-space:nowrap;flex:none}select,input{min-width:0;max-width:100%}
+nav button:is([data-v="chat"],[data-v="task"],[data-v="review"],[data-v="memory"],[data-v="settings"]){display:none}
 </style>
 </head>
 <body>
@@ -150,7 +152,7 @@ window.addEventListener('error', function (e) {
 });
 </script>
 <header>
-  <h1>Scholar<span>Trust</span> · 学术专家知识库</h1>
+  <h1><a href="/" style="color:inherit">Research<span>Scout</span> · 返回工作台</a></h1>
   <div class="stats" id="stats"><span>加载中…</span></div>
 </header>
 
@@ -503,7 +505,7 @@ function countryChip(o){
 }
 
 // 会话 id：多轮指代（"那这些人呢"）靠它把上一轮的结果集找回来
-const stSid = (() => {
+let stSid = (() => {
   let v = sessionStorage.getItem('st_sid');
   if (!v) {
     v = 's' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -629,12 +631,12 @@ fetch('/stats').then(r=>r.json()).then(d=>{
 // 系统状态横幅：LLM 未配置 / 重排降级，让新用户第一眼就知道还差什么
 fetch('/status').then(r=>r.json()).then(d=>{
   const msgs = [];
-  if (d.llm && !d.llm.configured) {
-    msgs.push('<b>LLM 未配置</b>：Agent 会退回规则链路。去右上角「模型设置」填 API Key（支持任意 OpenAI 兼容端点）即可启用完整 Agent。');
+  if (!d.data?.vectors) {
+    const mode=document.querySelector('#mode')
+    mode.value='bm25'
+    mode.querySelectorAll('option:not([value=bm25])').forEach(o=>o.disabled=true)
   }
-  if (d.rerank && !d.rerank.available) {
-    msgs.push('<b>交叉编码器未启用</b>：检索正常，但"库里到底有没有"的拒答判定会降级为词法匹配（可设置 ST_RERANK_DIR 启用）。');
-  }
+  if(d.data?.demo_db)msgs.push('当前为演示样本。推荐使用 BM25 关键词检索，点击左上角可返回研究助手。');
   const bar = $('#sysbar');
   if (msgs.length) {
     bar.style.display = 'block';
@@ -1380,7 +1382,7 @@ function draw(){
 })();
 
 // ---------- Agent ----------
-$('#cclear').onclick = ()=>{ $('#chatlog').innerHTML=''; histSave([]); };
+$('#cclear').onclick = ()=>{ $('#chatlog').innerHTML=''; histSave([]); stSid=crypto.randomUUID(); sessionStorage.setItem('st_sid', stSid); };
 $('#cexport').onclick = ()=>{
   const arr = histLoad();
   if (!arr.length){ alert('还没有对话可以导出'); return; }
@@ -1516,7 +1518,7 @@ async function askChat(){
     startPump();
   });
   es.addEventListener('refused', e=>{ refused=true; box.className='msg bot bad';
-    ans.textContent = JSON.parse(e.data).answer; });
+    pending = ""; clearInterval(pump); pump=null; buf=JSON.parse(e.data).answer; ans.textContent=buf; });
   es.addEventListener('citations', e=>{
     const data = JSON.parse(e.data);
     const items = data.items||[];
@@ -1553,6 +1555,9 @@ async function askChat(){
     $('#cstop').style.display = 'none';
     let meta = null;
     try { meta = JSON.parse(e.data); } catch(_) {}
+    if (typeof meta?.answer === 'string') {
+      pending = ''; buf=meta.answer; ans.innerHTML=mdToHtml(buf);
+    }
     const finish = () => {
       if (pending){ setTimeout(finish, 60); return; }
       clearInterval(pump); pump = null;

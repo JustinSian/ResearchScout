@@ -11,10 +11,10 @@ import time
 from pathlib import Path
 
 from app import tenant
-from app.config import DB_PATH
+from app.config import DEMO_PATH, DB_PATH
 from app.migrations import ensure_schema, open_for_migration, user_version
 
-DEMO_DB = DB_PATH.parent / "snapshot" / "demo.db"
+DEMO_DB = DEMO_PATH
 
 
 def create(tid: str, from_demo: bool = False) -> dict:
@@ -28,6 +28,10 @@ def create(tid: str, from_demo: bool = False) -> dict:
         if not DEMO_DB.exists():
             raise FileNotFoundError(f"demo db not found: {DEMO_DB}")
         shutil.copyfile(DEMO_DB, path)
+        from contextlib import closing
+        from app.sample import rebuild_counts
+        with closing(sqlite3.connect(path)) as conn, conn:
+            rebuild_counts(conn)
     else:
         conn = open_for_migration(path)
         try:

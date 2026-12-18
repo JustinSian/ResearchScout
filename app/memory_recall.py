@@ -23,7 +23,7 @@ _TOPIC_FALLBACK = {
     "帕金森": ["parkinson"],
     "阿尔茨海默病": ["alzheimer"],
     "阿尔茨海默": ["alzheimer"],
-    "单细胞测序": ["single-cell"],
+    "单细胞测序": ["single cell sequencing", "single cell RNA sequencing"],
     "肿瘤免疫微环境": ["tumor microenvironment", "immunotherapy"],
     "医学影像": ["medical imaging"],
     "蛋白质结构": ["protein structure"],
@@ -32,10 +32,10 @@ _TOPIC_FALLBACK = {
     "空间转录组": ["spatial transcriptomics"],
     "皮肤菌群": ["skin microbiome"],
     "乳腺癌": ["breast cancer"],
-    "扩散模型": ["diffusion model"],
+    "扩散模型": ["diffusion models", "diffusion model"],
     "模仿学习": ["imitation learning"],
     "多模态": ["multimodal"],
-    "病理图像": ["pathology"],
+    "病理图像": ["pathology images", "histopathology images"],
 }
 
 # 把记忆主题变成英文检索词
@@ -129,6 +129,8 @@ def note(hint: dict) -> str:
         parts.append(f"限制={hint['constraint']}")
     if hint.get("preference"):
         parts.append(f"偏好={hint['preference']}")
+    if hint.get("country"):
+        parts.append("国家="+hint["country"])
     if hint.get("org"):
         parts.append(f"单位={hint['org']}")
     if not parts:
@@ -155,7 +157,7 @@ def apply_to_parsed(parsed: dict, hint: dict) -> dict:
     # "推荐几个专家" 会被 facets.parse 当成主题"推荐几个"；这类短且无英文映射的
     # 片段是噪声，应该让记忆补位，而不是占着 topic 把记忆挡掉。
     _t = (out.get("topic") or "").strip()
-    if _t and len(_t) <= 4 and not topic_terms(_t):
+    if _t in {"推荐几个", "几个", "几位", "推荐", "推荐几位", "找几个", "推荐一些", "一些"}:
         out["topic"] = ""
         out["topic_en"] = []
 

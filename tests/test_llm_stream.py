@@ -54,6 +54,7 @@ class _FakeClient:
 @pytest.fixture()
 def fake(monkeypatch):
     def _install(lines):
+        monkeypatch.setenv("ST_MODEL_HOST_ALLOWLIST", "fake")
         monkeypatch.setattr(llm, "configured", lambda: True)
         monkeypatch.setattr(llm, "api_key", lambda: "k")
         monkeypatch.setattr(llm, "base_url", lambda: "http://fake")

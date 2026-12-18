@@ -36,8 +36,10 @@ WHERE p.status = 'published'
 
 
 def _facets(conn) -> dict:
-    if _FACETS["data"] and time.time() - _FACETS["at"] < 300:
-        return _FACETS["data"]
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    cached = _FACETS.copy()
+    if cached.get("path") == path and cached["data"] and time.time() - cached["at"] < 300:
+        return cached["data"]
     topics: dict[str, int] = {}
     insts: dict[str, int] = {}
     for r in conn.execute("SELECT topics, last_inst FROM people WHERE status='published'"):
@@ -52,7 +54,7 @@ def _facets(conn) -> dict:
         "insts": [{"name": k, "name_zh": label_inst(k), "count": v} for k, v in
                   sorted(insts.items(), key=lambda kv: -kv[1])[:28]],
     }
-    _FACETS.update(at=time.time(), data=data)
+    _FACETS.update(at=time.time(), data=data, path=path)
     return data
 
 

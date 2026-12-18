@@ -18,12 +18,13 @@ TOOLS = {
     "find_expert": "按条件/主题找专家。参数：country(CN/US/GB..), inst_kind(hospital/university/company/institute), "
                    "inst_name, cites_min(int), sort(relevance|cites|works|impact), limit(int), "
                    "topic(英文主题词), query(原始查询)",
-    "profile": "某位专家的画像。参数：name",
-    "collaborators": "某位专家的合作者。参数：name, limit",
+    "profile": "某位专家的画像。优先 pid，可用 name",
+    "collaborators": "某位专家的合作者。优先 pid，可用 name, limit",
     "works": "找论文。参数：query, limit",
-    "research_area": "某位专家的研究方向。参数：name",
+    "research_area": "某位专家的研究方向。优先 pid，可用 name",
+    "relation": "核对两位学者的直接共著，参数 pid_a/pid_b 或 name_a/name_b",
     "compare": "对比两位专家。参数：a, b",
-    "citations": "论文引用链（引用了谁 / 谁引用了它 / 两跳）。参数：query, hops(1|2)",
+    "citations": "论文引用链（引用了谁 / 谁引用了它 / 两跳）。参数：wid 或 query, hops(1|2)",
     "task": "多步尽调任务（评审匹配、深度对比、生成报告）。参数：intent, topic, candidate, manuscript",
 }
 
@@ -44,12 +45,13 @@ TOOLS = {
 ARG_WHITELIST = {
     "find_expert": {"country", "inst_kind", "inst_name", "cites_min", "sort",
                     "limit", "topic", "query"},
-    "profile": {"name"},
-    "collaborators": {"name", "limit"},
-    "works": {"query", "limit"},
-    "research_area": {"name"},
+    "profile": {"name", "pid"},
+    "collaborators": {"name", "pid", "limit"},
+    "works": {"query", "limit", "pid", "name"},
+    "research_area": {"name", "pid"},
+    "relation": {"pid_a", "pid_b", "name_a", "name_b"},
     "compare": {"a", "b"},
-    "citations": {"query", "hops"},
+    "citations": {"query", "wid", "hops"},
     "task": {"intent", "topic", "candidate", "manuscript"},
 }
 
@@ -125,6 +127,9 @@ def plan(query: str, context_hint: str = "") -> dict | None:
 
 
 def enabled() -> bool:
+    from app.eval_scope import directory
+    if directory.get():
+        return False
     """LLM 规划是否启用：ST_PLANNER=llm|auto 且 key 已配置。"""
     mode = (os.environ.get("ST_PLANNER") or "rules").strip().lower()
     return mode in ("llm", "auto") and llm.configured()
@@ -175,6 +180,23 @@ def to_call(parsed: dict, original: str) -> dict | None:
         if limit:
             call_args["limit"] = limit
         return {"tool": "find_expert", "args": call_args}
+    for k in ("pid", "pid_a", "pid_b", "wid"):
+        if k in args:
+            if not str(args[k]).isdigit() or not 0 < int(args[k]) < 2**63:
+                return None
+            args[k] = int(args[k])
+    if tool == "relation":
+        for x in ("a", "b"):
+            if args.get(x):
+                args.setdefault("name_" + x, args[x])
+        if not all(args.get("pid_" + x) or args.get("name_" + x) for x in ("a","b")):
+            return None
+        return {"tool": tool, "args": {k: args[k] for k in ARG_WHITELIST[tool] if k in args}}
+    if tool in ("profile","research_area","collaborators") and args.get("pid"):
+        params = {"pid": args["pid"]}
+        if limit and tool == "collaborators":
+            params["limit"] = limit
+        return {"tool": tool, "args": params}
     if tool == "profile":
         return {"tool": "profile", "args": {"name": args.get("name") or original}}
     if tool == "research_area":
@@ -186,6 +208,10 @@ def to_call(parsed: dict, original: str) -> dict | None:
         return {"tool": "collaborators", "args": call_args}
     if tool == "works":
         call_args = {"query": args.get("query") or original}
+        if args.get("pid"):
+            call_args["pid"] = args["pid"]
+        elif args.get("name"):
+            call_args["name"] = str(args["name"])[:128]
         if limit:
             call_args["limit"] = limit
         return {"tool": "works", "args": call_args}
@@ -194,6 +220,8 @@ def to_call(parsed: dict, original: str) -> dict | None:
             hops = 1 if int(args.get("hops") or 1) <= 1 else 2
         except Exception:
             hops = 1
+        if args.get("wid"):
+            return {"tool": tool, "args": {"wid": args["wid"], "hops": hops}}
         return {"tool": "citations", "args": {"query": args.get("query") or original,
                                              "hops": hops}}
     if tool == "compare":

@@ -12,11 +12,11 @@ import re
 from contextvars import ContextVar
 from pathlib import Path
 
-from app.config import DB_PATH
+from app.config import DB_PATH, STATE_DIR
 
 TID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _root_env = os.environ.get("ST_TENANT_DIR")
-TENANT_ROOT = Path(_root_env) if _root_env else DB_PATH.parent / "tenants"
+TENANT_ROOT = Path(_root_env) if _root_env else STATE_DIR / "tenants"
 
 _current: ContextVar[str | None] = ContextVar("tenant_id", default=None)
 

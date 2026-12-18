@@ -44,3 +44,20 @@ def _prepare_db() -> None:
 
 
 _prepare_db()
+# Never pick up a developer's local service settings or make a paid request in CI.
+os.environ["ST_IGNORE_ENV"] = "1"
+for _key in ("DEEPSEEK_API_KEY", "LLM_API_KEY", "ANYSEARCH_API_KEY", "ST_PUBLIC",
+             "ST_MEM_DB", "ST_STATE_DIR", "ST_USER_TOKEN_SECRET", "ST_ADMIN_KEY",
+             "ST_READ_KEY", "ST_READ_AUTH", "ST_API_KEY", "ST_AUTO_EXPAND",
+             "ST_TENANT_DIR", "ST_AUDIT_LOG", "ST_AUDIT_WEBHOOK", "ST_SHARE_EPISODES"):
+    os.environ.pop(_key, None)
+
+def _isolate_model_settings():
+    from app import model_config, secrets_store
+    isolated = Path(tempfile.mkdtemp(prefix="rs-config-"))
+    atexit.register(shutil.rmtree, isolated, ignore_errors=True)
+    model_config.CONFIG_PATH = isolated / "model_config.json"
+    secrets_store.SECRETS_PATH = isolated / "secrets.json"
+
+
+_isolate_model_settings()

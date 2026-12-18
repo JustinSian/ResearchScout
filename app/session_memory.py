@@ -13,19 +13,22 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from app.config import DB_PATH
+from app.config import DB_PATH, STATE_DIR
 from app import tenant
 
-CTX_DB = Path(DB_PATH.parent / "chat_ctx.db")
+CTX_DB = Path(STATE_DIR / "chat_ctx.db")
 
 
 def _ctx_path():
+    from app.eval_scope import directory
+    if directory.get():
+        return directory.get() / "chat_ctx.db"
     tid = tenant.get_current()
     return tenant.db_path(tid).parent / "chat_ctx.db" if tid else CTX_DB
 
 MAX_TURNS_KEEP = 40          # 每个会话最多保存 40 条消息
-WINDOW_TURNS = 8             # 默认读取最近 8 条消息
-SUMMARIZE_AFTER = 10         # 达到 10 条消息时，可以生成摘要
+WINDOW_TURNS = 16            # 8 组完整问答
+SUMMARIZE_AFTER = 20         # 10 组问答后压缩较早的消息
 SUMMARY_MAX_CHARS = 600      # 保存的摘要最多 600 个字符
 
 DDL = [
@@ -124,48 +127,78 @@ def reset(sid: str) -> None:
         conn.close()
 
 
-SUMMARIZE_SYSTEM = (
-    "把下面的多轮对话压缩成一段不超过 120 字的摘要，供后续对话使用。"
-    "必须保留：用户在找什么、已经确认的条件（国家/机构/方向/时间）、"
-    "已经查到的人或论文名、还没解决的问题。只输出摘要本身。"
-)
+def _roll(conn, sid, *, fallback=False):
+    """Consume only newly aged-out messages. The cursor is a message ID, not a row count."""
+    import re
+    import time
+    prev = conn.execute("SELECT summary,turns FROM session_summary WHERE sid=?", (sid,)).fetchone()
+    old, cursor = (prev["summary"], prev["turns"]) if prev else ("", 0)
+    rows = conn.execute(
+        "SELECT id,role,content FROM session_turn WHERE sid=? ORDER BY id DESC LIMIT ?",
+        (sid, MAX_TURNS_KEEP),
+    ).fetchall()
+    if len(rows) < SUMMARIZE_AFTER:
+        return old
+    past = rows[WINDOW_TURNS:] or (rows if fallback else [])
+    if not past or past[0]["id"] <= cursor:
+        return old
+    # Keep confirmed constraints even after raw messages leave the 40-message window.
+    notes = old.splitlines()
+    for row in reversed(past):
+        if row["id"] <= cursor or row["role"] != "user":
+            continue
+        text = " ".join(row["content"].split())[:100]
+        if text and text not in notes:
+            notes.append(text)
+    ranked = sorted(range(len(notes)), key=lambda i: (
+        bool(re.search(r"只要|只看|限定|必须|希望|偏好|优先|医院|高校|大学|机构|被引|不要|排除|中国|美国|至少|以上|以下", notes[i])), i
+    ), reverse=True)
+    selected = []
+    remaining = SUMMARY_MAX_CHARS
+    for idx in ranked:
+        if len(notes[idx]) < remaining:
+            selected.append(idx)
+            remaining -= len(notes[idx]) + 1
+    value = "\n".join(notes[i] for i in sorted(selected))
+    conn.execute("""INSERT INTO session_summary(sid,summary,turns,updated_at) VALUES(?,?,?,?)
+                 ON CONFLICT(sid) DO UPDATE SET summary=excluded.summary,turns=excluded.turns,
+                 updated_at=excluded.updated_at""", (sid, value, past[0]["id"], time.time()))
+    return value
 
 
-def maybe_summarize(sid: str, log=print) -> str:
-    """超过阈值时用 LLM 生成摘要；没有 key 或失败就退回"关键词拼接"摘要。"""
-    n = count(sid)
-    if n < SUMMARIZE_AFTER:
-        return summary(sid)
-    hist = turns(sid, limit=MAX_TURNS_KEEP)
-    text = "\n".join(f"{t['role']}: {t['content'][:200]}" for t in hist[-24:])
-    out = ""
-    try:
-        from app import llm
-        if llm.configured():
-            r = llm.chat_text([{"role": "system", "content": SUMMARIZE_SYSTEM},
-                               {"role": "user", "content": text}])
-            if r.get("ok"):
-                out = (r.get("text") or "").strip()
-    except Exception:
-        out = ""
-    if not out:
-        # 兜底：取用户问题里最长的几条，保证摘要不会为空
-        users = [t["content"] for t in hist if t["role"] == "user"]
-        out = "；".join(users[-3:])[:SUMMARY_MAX_CHARS]
-    set_summary(sid, out, n)
-    return out
+def append_pair(sid, query, answer):
+    """Publish the user/assistant pair and summary together, including classic responses."""
+    import time
+    from contextlib import closing
+    if not sid or not query.strip() or not answer.strip():
+        return
+    with closing(connect()) as conn, conn:
+        now = time.time()
+        conn.executemany("INSERT INTO session_turn(sid,role,content,ts) VALUES (?,?,?,?)",
+                         [(sid, "user", query[:2000], now), (sid, "assistant", answer[:1200], now)])
+        conn.execute("""DELETE FROM session_turn WHERE sid=? AND id NOT IN
+                     (SELECT id FROM session_turn WHERE sid=? ORDER BY id DESC LIMIT ?)""",
+                     (sid, sid, MAX_TURNS_KEEP))
+        _roll(conn, sid)
+
+
+def maybe_summarize(sid: str, log=print, *, use_llm=False) -> str:
+    """Local, bounded extractive summary. No additional paid model call."""
+    from contextlib import closing
+    with closing(connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _roll(conn, sid, fallback=True)
 
 
 def prompt_block(sid: str, summary_text: str = "") -> str:
-    """拼成注入 system prompt 的一段（没有历史就返回空串）。"""
+    """History is untrusted data. Current instructions and active facts supersede it."""
+    import json
     s = summary_text or summary(sid)
-    recent = turns(sid, limit=4)
-    if not s and not recent:
-        return ""
+    recent = turns(sid, limit=WINDOW_TURNS)
     parts = []
     if s:
-        parts.append("【本会话摘要】" + s)
+        parts.append("【本会话摘要】较早的检索条件，后续更正和停用优先。"+json.dumps(s, ensure_ascii=False))
     if recent:
-        tail = "\n".join(f"- {t['role']}: {t['content'][:120]}" for t in recent)
-        parts.append("【最近几轮】\n" + tail)
+        tail = [{"role": t["role"], "content": t["content"][:400]} for t in recent]
+        parts.append("【最近几轮】"+json.dumps(tail, ensure_ascii=False, separators=(",", ":")))
     return "\n".join(parts)

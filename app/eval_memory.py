@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import statistics
+import math
 import time
 from pathlib import Path
+
+from app.eval_scope import isolated_run
 
 CASES_PATH = Path(__file__).resolve().parents[1] / "eval" / "memory.jsonl"
 NOTE_MARK = "（已按你的长期记忆"
@@ -52,7 +54,7 @@ def score_case(case: dict, result: dict, active_values: list[str],
                as_of_values: list[str] | None = None) -> dict:
     """纯函数：根据 case 的期望检查一次运行结果。"""
     text = (result or {}).get("answer") or ""
-    values = active_values if case.get("ability") != "temporal" else (as_of_values or active_values)
+    values = active_values if case.get("ability") != "temporal" else (active_values if as_of_values is None else as_of_values)
     checks = {}
     exp = case.get("expect") or {}
     if exp.get("fact_any"):
@@ -68,8 +70,11 @@ def score_case(case: dict, result: dict, active_values: list[str],
             "chars": len(text)}
 
 
+
+
+@isolated_run
 def run(cases: list[dict], log=print) -> dict:
-    from app import memory_extract, supervisor, user_memory
+    from app import api, memory_extract, user_memory
 
     rows = []
     for c in cases:
@@ -88,7 +93,7 @@ def run(cases: list[dict], log=print) -> dict:
         t0 = time.perf_counter()
         r = None
         for q in (c.get("turns") or [c["q"]]):
-            r = supervisor.run(q, sid=f"{uid}-sid", log=lambda *_: None, uid=uid)
+            r = api._execute_turn(q, sid=f"{uid}-sid", uid=uid, rules_only=True)
         ms = (time.perf_counter() - t0) * 1000
         active = _active_values(uid)
         as_of = None
@@ -124,7 +129,7 @@ def run(cases: list[dict], log=print) -> dict:
         "by_ability": by_ability,
         "stale_rate": round(sum(1 for r in stale_cases if not r["checks"]["fact_none_ok"])
                             / max(len(stale_cases), 1), 4),
-        "latency_ms_p95": round(sorted(ms)[max(0, int(n * 0.95) - 1)], 1) if ms else 0,
+        "latency_ms_p95": round(sorted(ms)[max(0, math.ceil(n * 0.95) - 1)], 1) if ms else 0,
         "fills_rate": round(sum(1 for r in rows if r.get("memory_fills")) / n, 4),
         "failed": [r["id"] for r in rows if not r["passed"]],
     }
@@ -145,7 +150,7 @@ def main() -> None:
         print(json.dumps(s, ensure_ascii=False, indent=2))
         return
     print()
-    print(f"  通过率 {s['pass_rate']:.0%}（{int(s['pass_rate']*s['cases'])}/{s['cases']}）"
+    print(f"  通过率 {s['pass_rate']:.0%}（{round(s['pass_rate']*s['cases'])}/{s['cases']}）"
           f" · 过期事实误用 {s['stale_rate']:.0%} · 记忆进检索 {s['fills_rate']:.0%}"
           f" · p95 {s['latency_ms_p95']}ms")
     for k, v in sorted(s["by_ability"].items()):

@@ -55,3 +55,6 @@ Thumbs.db
 
 # ---- 本地归档：商业化分析，不进入开源仓库 ----
 docs/internal/
+
+# Local memories, accounting and other runtime data
+/state/

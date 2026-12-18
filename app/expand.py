@@ -159,12 +159,20 @@ def _upsert_person(conn, author: dict, publish: bool, topic: str = "",
 
 
 def _upsert_work(conn, w: dict) -> int | None:
-    oid = w.get("id")
+    oid = _short_oid(w.get("id"))
     if not oid:
         return None
-    row = conn.execute("SELECT wid FROM works WHERE openalex_id=?", (oid,)).fetchone()
+    row = conn.execute("SELECT wid FROM works WHERE openalex_id IN (?,?)",
+                       (oid, "https://openalex.org/" + oid)).fetchone()
+    if not row and w.get("doi"):
+        row = conn.execute("SELECT wid FROM works WHERE lower(doi)=lower(?) LIMIT 1", (w["doi"],)).fetchone()
     if row:
-        return int(row["wid"])
+        wid = int(row["wid"])
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='works_fts'").fetchone():
+            conn.execute("""INSERT INTO works_fts(rowid,title,abstract)
+                            SELECT wid,title,abstract FROM works WHERE wid=?
+                            AND NOT EXISTS (SELECT 1 FROM works_fts WHERE rowid=?)""", (wid, wid))
+        return wid
     from app.openalex import abstract_from_inverted
     venue = (((w.get("primary_location") or {}).get("source") or {}) or {}).get("display_name")
     cur = conn.execute(
@@ -172,7 +180,10 @@ def _upsert_work(conn, w: dict) -> int | None:
            VALUES(?,?,?,?,?,?,?,?)""",
         (oid, w.get("doi"), w.get("title"), abstract_from_inverted(w.get("abstract_inverted_index")),
          w.get("publication_year"), int(w.get("cited_by_count") or 0), venue, w.get("type")))
-    return int(cur.lastrowid)
+    wid = int(cur.lastrowid)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='works_fts'").fetchone():
+        conn.execute("INSERT INTO works_fts(rowid,title,abstract) SELECT wid,title,abstract FROM works WHERE wid=?", (wid,))
+    return wid
 
 
 
@@ -396,16 +407,8 @@ def _find_authors(topic: str, max_authors: int) -> tuple[list[dict], int]:
 
 
 def _index_person(conn, pid: int, name: str, topics: list[str], inst: str | None) -> None:
-    """把作者写进 people_fts（外部内容表必须显式维护，否则新人查不到）。"""
-    try:
-        # 写独立索引：不碰主索引，保证主索引的统计量可复现
-        conn.execute("DELETE FROM people_fts_exp WHERE rowid=?", (int(pid),))
-        conn.execute(
-            "INSERT INTO people_fts_exp(rowid, name, topics, inst) VALUES(?,?,?,?)",
-            (int(pid), name or "", " ".join(topics or []), inst or ""))
-        conn.execute("DELETE FROM people_fts WHERE rowid=?", (int(pid),))
-    except Exception:
-        pass
+    from app.db import index_person
+    index_person(conn, pid)
 
 
 def reindex_missing(log=print) -> int:
@@ -614,6 +617,13 @@ def audit_expansions(topic: str | None = None, log=print) -> dict:
 
 # 中文学科/领域名 → 英文检索词。OpenAlex 是英文库，不翻译就搜不到（实测"建筑"0 命中）。
 ZH2EN = {
+    "量子光学": "quantum optics", "图神经网络": "graph neural networks",
+    "超导量子比特": "superconducting qubits", "神经形态计算": "neuromorphic computing",
+    "量子计算": "quantum computing", "量子信息": "quantum information",
+    "检索增强生成": "retrieval augmented generation", "大语言模型": "large language models",
+    "多智能体": "multi-agent systems", "智能体": "AI agents", "具身智能": "embodied intelligence",
+    "推荐系统": "recommender systems", "联邦学习": "federated learning", "自动驾驶": "autonomous driving",
+    "机器人": "robotics", "天体物理": "astrophysics", "钙钛矿太阳能电池": "perovskite solar cells",
     "建筑": "architectural design", "建筑设计": "architectural design", "城市规划": "urban planning",
     "土木": "civil engineering", "医学": "medicine", "临床": "clinical medicine",
     "护理": "nursing", "药学": "pharmacy", "公共卫生": "public health",

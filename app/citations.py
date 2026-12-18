@@ -99,11 +99,13 @@ def citing_of(wid: int, limit: int = 20, offset: int = 0) -> dict:
 
 
 def resolve_work(query: str) -> dict | None:
-    """把一个标题/关键词解析成库内论文：先精确标题，再 FTS。"""
+    """用编号或连续标题片段定位论文，优先完整标题。"""
     q = (query or "").strip()
     if not q:
         return None
     if q.isdigit():
+        if not q.isascii() or len(q) > 19 or int(q) > 2**63-1:
+            return None
         conn = connect()
         try:
             w = _work(conn, int(q))
@@ -113,13 +115,8 @@ def resolve_work(query: str) -> dict | None:
     conn = connect()
     try:
         row = conn.execute(
-            "SELECT wid,title,year,cites,venue FROM works WHERE title LIKE ? ORDER BY cites DESC LIMIT 1",
-            (f"%{q}%",)).fetchone()
-        if row:
-            return dict(row)
-        row = conn.execute(
-            "SELECT wid,title,year,cites,venue FROM works WHERE title LIKE ? ORDER BY cites DESC LIMIT 1",
-            (f"%{q.split()[0]}%",)).fetchone()
+            "SELECT wid,title,year,cites,venue FROM works WHERE instr(lower(title),lower(?))>0 "
+            "ORDER BY length(title),cites DESC LIMIT 1", (q,)).fetchone()
         return dict(row) if row else None
     finally:
         conn.close()

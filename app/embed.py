@@ -5,12 +5,13 @@ bge 的用法就两行（CLS + normalize），自己写反而少一个依赖、�
 """
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 
 import numpy as np
 
-MODEL_DIR = Path(__file__).resolve().parents[1] / "data" / "models" / "bge-small-en"
+MODEL_DIR = Path(os.getenv("ST_EMBED_DIR") or Path(__file__).resolve().parents[1] / "data" / "models" / "bge-small-en")
 _LOCK = threading.Lock()
 _STATE: dict = {}
 
@@ -19,6 +20,20 @@ def _load():
     with _LOCK:
         if _STATE:
             return _STATE["tok"], _STATE["model"]
+        if (MODEL_DIR / "model.onnx").is_file():
+            from tokenizers import Tokenizer
+            import onnxruntime as ort
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 3
+            options.inter_op_num_threads = 1
+            session = ort.InferenceSession(str(MODEL_DIR / "model.onnx"), options, providers=["CPUExecutionProvider"])
+            tok = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
+            tok.enable_padding()
+            tok.enable_truncation(max_length=256)
+            _STATE.update(tok=tok, model=session)
+            return tok, session
+        if not (MODEL_DIR / "config.json").is_file():
+            raise FileNotFoundError("缺少本地 BGE 编码模型")
         import torch
         from transformers import AutoModel, AutoTokenizer
 
@@ -31,9 +46,18 @@ def _load():
 # 批量转向量
 def encode(texts: list[str], batch_size: int = 64, max_length: int = 256) -> np.ndarray:
     """返回 L2 归一化后的 float32 矩阵 (n, 384)。"""
-    import torch
-
     tok, model = _load()
+    if hasattr(model, "get_inputs"):
+        batches = []
+        for i in range(0, len(texts), batch_size):
+            rows = tok.encode_batch(texts[i:i + batch_size])
+            values = {"input_ids": "ids", "token_type_ids": "type_ids", "attention_mask": "attention_mask"}
+            feed = {f.name: np.asarray([getattr(row, values[f.name]) for row in rows], dtype=np.int64)
+                    for f in model.get_inputs()}
+            hidden = model.run(None, feed)[0][:, 0, :]
+            batches.append(hidden / np.maximum(np.linalg.norm(hidden, axis=1, keepdims=True), 1e-9))
+        return np.vstack(batches).astype(np.float32) if batches else np.zeros((0, 384), dtype=np.float32)
+    import torch
     out: list[np.ndarray] = []
     with torch.no_grad():
         for i in range(0, len(texts), batch_size):

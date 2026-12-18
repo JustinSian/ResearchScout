@@ -62,11 +62,24 @@ def extract(query: str) -> list[dict]:
     q = (query or "").strip()
     if not q:
         return []
+    if q == "停用我的研究方向和领域":
+        return [{"op": "expire", "key": k, "value": ""} for k in ("topic", "field")]
+    if q.startswith("请记住我的研究方向是"):
+        topic = q.removeprefix("请记住我的研究方向是").strip()
+        if 2 <= len(topic) <= 20:
+            return [{"op": "set", "key": "topic", "value": topic}]
+        return []
     # 先剥掉祈使前缀："帮我找…"里的"我"不是自述，避免把检索请求写成记忆
     probe = re.sub(r"(?:请)?(?:帮我|给我们|给我|替我|帮忙)", "", q)
     if not re.search(r"我|(?<![A-Za-z])[Ii](?![A-Za-z])|\bmy\b", probe):
         return []
     out: list[dict] = []
+    if re.search(r"谁|什么|哪些|怎么|如何|是否|吗[？?。]?$|[?？]", q):
+        return []
+    change = re.fullmatch(r"(?:我|我的研究方向)(?:现在|最近|已经|目前)?(?:转做|改做|转向|改为|换成|转为)(?:研究)?(.{2,40}?)(?:了)?[。！!]?", q)
+    if change and (topic := _clean(change[1])) and not re.search(r"找|推荐|请|[，,；;]", topic):
+        return [{"op": "set", "key": "topic", "value": topic}]
+
 
     m = _REDIRECT.search(q) or _EN_REDIRECT.search(q)
     if m:

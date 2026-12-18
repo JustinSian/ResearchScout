@@ -22,6 +22,8 @@ jobs:
           pip install -r requirements-langgraph.txt pytest==7.4.0
       - name: 单元测试（每进程临时副本，拒绝仓库内 ST_DB）
         run: python -m pytest tests -q
+      - name: 离线样本检索与内容核对
+        run: python scripts/eval_demo.py --rows
       - name: README 与代码一致（数字/章节/文件）
         run: python scripts/check_readme.py
       - name: 语法检查（全部模块可编译）
@@ -96,9 +98,9 @@ jobs:
         run: |
           docker compose exec -T app python - <<'PY'
           import sqlite3
-          from app.config import DB_PATH, SCHEMA_PATH
+          from app.config import DEMO_PATH, SCHEMA_PATH
           from app.db import migrate
-          conn = sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+          conn = sqlite3.connect(DEMO_PATH.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
           try:
               migrate(conn)
               conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))

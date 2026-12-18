@@ -20,11 +20,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-from app.config import DB_PATH
+from app.config import DB_PATH, STATE_DIR
 from app import tenant
 
 _LOCK = threading.Lock()
-AUDIT_PATH = Path(os.environ.get("ST_AUDIT_LOG") or DB_PATH.parent / "audit.ndjson")
+AUDIT_PATH = Path(os.environ.get("ST_AUDIT_LOG") or STATE_DIR / "audit.ndjson")
 GENESIS = "0" * 64
 
 # P1-7 外送：后台单 worker 保序 POST；失败不阻塞业务，只记指标。

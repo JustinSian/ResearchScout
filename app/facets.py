@@ -18,8 +18,8 @@
 """
 from __future__ import annotations
 
-import json
 import re
+from contextlib import closing
 
 from app.db import connect
 
@@ -108,7 +108,7 @@ def to_int(tok: str) -> int | None:
     return total + section + number or None
 
 
-_NUM = r"(?:\d{2,7}|[一二两三四五六七八九十百千万]{1,6})"
+_NUM = r"(?:\d{1,12}|[一二两三四五六七八九十百千万]{1,6})"
 # 同一个意图有多种说法，都要认：“被引超过 500” / “被引 500 以上” / “被引 500+” /
 # “被引至少 500” / “引用不低于 500” / “被引超 500” / “被引五百以上”。
 # 只支持一种写法 = 线上换个说法就失效。
@@ -171,7 +171,7 @@ def parse(query: str) -> dict:
         _v = to_int(m.group(1) or m.group(2))
         if _v:
             facets["cites_min"] = _v
-        notes.append(f"被引≥{m.group(1)}")
+        notes.append(f"被引≥{_v}")
 
     for name, rx in SORT_WORDS:
         if rx.search(q):
@@ -188,8 +188,8 @@ def parse(query: str) -> dict:
 
     # 把已识别的条件短语从主题里剥掉，避免"呼吸科 ，被引超过 1000，前 5"这种垃圾主题
     rest = q
-    rest = CITES_NUM.sub(" ", rest)
-    rest = re.sub(r"被引(?:数|量)?\s*(?:超过|大于|>|>=)?\s*\d{2,7}", " ", rest)
+    rest = re.sub(CITES_NUM.pattern + r"\s*次?", " ", rest)
+    rest = re.sub(r"被引(?:数|量)?\s*(?:超过|大于|>|>=)?\s*\d{1,12}", " ", rest)
     rest = TOP_N.sub(" ", rest)
     rest = HIGH_CITES.sub(" ", rest)
     for zh in COUNTRY:
@@ -253,8 +253,9 @@ def search(facets: dict, limit: int = 0) -> dict:
     # 用 AND 会把「中国的呼吸科专家」查成 0 人（踩过）。
     match_expr = " OR ".join(f"({_fts_query(t)})" for t in terms if _fts_query(t)) if terms else ""
     if match_expr:
-        where.append("p.pid IN (SELECT rowid FROM people_fts WHERE people_fts MATCH ?)")
-        args.append(match_expr)
+        where.append("""p.pid IN (SELECT rowid FROM people_fts WHERE people_fts MATCH ?
+                     UNION ALL SELECT rowid FROM people_fts_exp WHERE people_fts_exp MATCH ?)""")
+        args.extend([match_expr,match_expr])
 
     if facets.get("country"):
         where.append("p.country = ?")
@@ -348,48 +349,32 @@ def search(facets: dict, limit: int = 0) -> dict:
                 return (-r["topic_hits"], -r["work_hits"])
             return (-r["topic_hits"], -r["work_hits"], -(r.get(secondary) or 0))
 
-        rows.sort(key=_key)
+        if not any(n.startswith("排序=") for n in facets.get("notes", [])):
+            rows.sort(key=_key)
         rows = rows[:limit]
         for r in rows:
             r.pop("topics", None)      # 只用于算命中数，别塞进响应里
 
-    # FTS 没命中但确实有主题词 → 用 LIKE 在 topics 上兜底（英文概念就存在这里）
+    # Only remove the FTS condition. Keep publication status, requested filters and the prior candidate set.
     if not rows and terms:
-        try:
-            conn2 = connect()
-            like = " OR ".join(["p.topics LIKE ?"] * len(terms))
-            like_args = [f"%{t}%" for t in terms]
-            # 复用除 FTS 之外的过滤条件（where[0] 恒为 status，其后才是各 facet）
-            extra = where[1:] if match_expr else where[:]
-            if match_expr:
-                extra = where[1:]
-                # where 里 FTS 条件在第 1 位，其余条件与 args 的对应关系需同步裁剪
-                extra_args = [a for a in args[1:]]
-            else:
-                extra_args = list(args)
-            conds = extra + [f"({like})"]
-            sql2 = (f"SELECT p.pid, p.name, p.name_zh, p.country, p.works_count, "
-                    f"p.cited_by_count, p.source, i.name AS inst, i.kind AS inst_kind "
-                    f"FROM people p LEFT JOIN institutions i ON i.iid = p.inst_id "
-                    f"WHERE {' AND '.join(conds)} ORDER BY {order} LIMIT ?")
-            rows = [dict(r) for r in conn2.execute(sql2, (*extra_args, *like_args, limit))]
-            total = max(total, len(rows))
-            conn2.close()
-        except Exception:
-            pass
+        extra = where[:1] + where[2:] if match_expr else list(where)
+        extra_args = args[2:] if match_expr else list(args)
+        tag_condition = " OR ".join(["instr(lower(p.topics), lower(?)) > 0"] * len(terms))
+        title_condition = " OR ".join(["instr(lower(w.title), lower(?)) > 0"] * len(terms))
+        conds = extra + [f"""({tag_condition} OR p.pid IN (
+            SELECT a.pid FROM work_authors a JOIN works w USING(wid) WHERE {title_condition}
+        ))"""]
+        base = ("FROM people p LEFT JOIN institutions i ON i.iid = p.inst_id WHERE "
+                + " AND ".join(conds))
+        params = (*extra_args, *terms, *terms)
+        with closing(connect()) as fallback:
+            sql2 = ("SELECT p.pid, p.name, p.name_zh, p.country, p.works_count, p.cited_by_count, "
+                    f"p.source, i.name AS inst, i.kind AS inst_kind {base} ORDER BY {order}, p.pid LIMIT ?")
+            rows = [dict(r) for r in fallback.execute(sql2, (*params, limit))]
+            total = fallback.execute("SELECT COUNT(*) " + base, params).fetchone()[0]
 
-    # 条件过严导致 0 结果 → 放宽被引门槛再试一次，并把"为什么放宽"告诉用户
+    # Let the caller suggest a broader search. A numeric minimum is a hard filter.
     relaxed = ""
-    if not rows and facets.get("cites_min"):
-        relaxed = f"没有同时满足「被引≥{facets['cites_min']}」的人，已自动放宽该条件"
-        retry = dict(facets)
-        retry["cites_min"] = None
-        retry["topic_en"] = terms
-        sub = search(retry, limit=limit)
-        rows, total = sub["items"], sub["total"]
-        facets = sub["facets"]
-        facets["notes"] = [n for n in facets.get("notes", []) if "被引" not in n]
-
     return {"facets": facets, "count": len(rows), "total": total, "items": rows,
             "order": order.split()[0], "terms": terms, "relaxed": relaxed}
 

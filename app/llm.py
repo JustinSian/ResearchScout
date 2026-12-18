@@ -23,7 +23,11 @@ OpenRouter / vLLM / LM Studio / Ollama 等），用中性别名即可：
 from __future__ import annotations
 
 import json
+from functools import wraps
+from contextvars import ContextVar
+from contextlib import contextmanager
 import os
+import ssl
 import time
 from pathlib import Path
 
@@ -58,8 +62,35 @@ def load_env(path: str | Path | None = None) -> None:
 
 
 def _ensure_env() -> None:
-    if not _ENV_LOADED:
+    if not _ENV_LOADED and os.environ.get("ST_IGNORE_ENV") != "1":
         load_env()
+
+
+# Replace the mapping in one assignment. Each request pins its own immutable view.
+_runtime = {}
+_view = ContextVar("llm_settings", default=None)
+
+
+def settings():
+    view = _view.get()
+    return _runtime if view is None else view
+
+
+@contextmanager
+def use_settings(cfg=None):
+    view = dict(settings() if cfg is None else cfg)
+    token = _view.set(view)
+    try:
+        if "api_key" not in view:
+            view["api_key"] = api_key()
+        yield
+    finally:
+        _view.reset(token)
+
+
+def env_base():
+    _ensure_env()
+    return (os.getenv("LLM_BASE_URL") or os.getenv("DEEPSEEK_BASE_URL") or DEFAULT_BASE).strip().rstrip("/")
 
 
 def _pick(name: str, legacy: str | None, default: str) -> str:
@@ -68,13 +99,17 @@ def _pick(name: str, legacy: str | None, default: str) -> str:
 
 
 def api_key() -> str:
+    if os.getenv("ST_OFFLINE_DEMO") == "1":
+        return ""
     _ensure_env()
-    return (
-        os.environ.get("LLM_API_KEY")
-        or os.environ.get("DEEPSEEK_API_KEY")
-        or secrets_store.get()
-        or ""
-    ).strip()
+    cfg = settings()
+    if "api_key" in cfg:
+        return cfg["api_key"]
+    if cfg.get("key_slot"):
+        return secrets_store.get(cfg["key_slot"])
+    if base_url() != env_base():
+        return ""
+    return (os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or secrets_store.get() or "").strip()
 
 
 def configured() -> bool:
@@ -82,11 +117,11 @@ def configured() -> bool:
 
 
 def model() -> str:
-    return _pick("LLM_MODEL", "DEEPSEEK_MODEL", DEFAULT_MODEL)
+    return settings().get("model") or _pick("LLM_MODEL", "DEEPSEEK_MODEL", DEFAULT_MODEL)
 
 
 def base_url() -> str:
-    return _pick("LLM_BASE_URL", "DEEPSEEK_BASE_URL", DEFAULT_BASE).rstrip("/")
+    return (settings().get("base_url") or env_base()).rstrip("/")
 
 
 
@@ -99,16 +134,20 @@ def _safe_base() -> str:
 
 def json_mode() -> str:
     _ensure_env()
-    return (os.environ.get("LLM_JSON_MODE") or "json_object").strip()
+    return (settings().get("json_mode") or os.environ.get("LLM_JSON_MODE") or "json_object").strip()
 
 
 def price_input() -> float:
     _ensure_env()
+    if settings().get("price_in") is not None:
+        return float(settings()["price_in"])
     return pricing.price_in(model())
 
 
 def price_output() -> float:
     _ensure_env()
+    if settings().get("price_out") is not None:
+        return float(settings()["price_out"])
     return pricing.price_out(model())
 
 
@@ -116,7 +155,27 @@ def cost_usd(prompt_tokens: int, completion_tokens: int) -> float:
     return round((prompt_tokens or 0) / 1e6 * price_input()
                  + (completion_tokens or 0) / 1e6 * price_output(), 8)
 
+_meter = ContextVar("evaluation_budget", default=None)
+
+
+def _metered(fn):
+    @wraps(fn)
+    def checked(*args, **kwargs):
+        meter = _meter.get()
+        if meter is not None:
+            size = len(json.dumps([args, kwargs], ensure_ascii=False,default=str).encode()) + 384
+            if meter["spent"] + cost_usd(size, 1200) > meter["limit"]:
+                meter["exhausted"] = True
+                return {"ok": False, "error": "评测预算不足", "cost_usd": 0}
+        with use_settings():
+            return fn(*args, **kwargs)
+    return checked
+
+
 def _record_usage(pt: int, ct: int) -> None:
+    meter = _meter.get()
+    if meter is not None:
+        meter["spent"] += cost_usd(pt, ct)
     try:
         usage.record(model(), pt, ct, cost_usd(pt, ct))
     except Exception:
@@ -124,6 +183,14 @@ def _record_usage(pt: int, ct: int) -> None:
 
 
 
+def _client(timeout):
+    # On Windows load system roots alongside OpenSSL's configured CA paths.
+    # Keep certificate and host checks enabled on every platform.
+    return httpx.Client(timeout=timeout, follow_redirects=False,
+                        verify=ssl.create_default_context() if os.name == "nt" else True)
+
+
+@_metered
 def chat_json(system: str, user: str, *, timeout: float = 40.0,
               retries: int = 2, temperature: float = 0.0) -> dict:
     """调用模型，要求返回 JSON 对象。
@@ -151,16 +218,16 @@ def chat_json(system: str, user: str, *, timeout: float = 40.0,
     t0 = time.perf_counter()
     for attempt in range(retries + 1):
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-                r = client.post(f"{_safe_base()}/chat/completions",
-                                json=payload, headers=headers)
+            with _client(timeout) as client:
+                r = client.post(f"{_safe_base()}/chat/completions", json=payload, headers=headers)
             if r.status_code in (401, 403):
                 return {"ok": False, "error": f"鉴权失败 {r.status_code}",
                         "ms": round((time.perf_counter() - t0) * 1000, 1), "usage": {},
                         "fatal": True}
             if r.status_code == 429 or r.status_code >= 500:
                 last_err = f"HTTP {r.status_code}"
-                time.sleep(1.5 * (attempt + 1))
+                if attempt < retries:
+                    time.sleep(1.5 * (attempt + 1))
                 continue
             r.raise_for_status()
             body = r.json()
@@ -168,20 +235,21 @@ def chat_json(system: str, user: str, *, timeout: float = 40.0,
             usage = body.get("usage") or {}
             pt = int(usage.get("prompt_tokens") or 0)
             ct = int(usage.get("completion_tokens") or 0)
+            _record_usage(pt, ct)
             try:
                 data = json.loads(_strip_fence(text))
             except Exception as exc:
                 return {"ok": False, "error": f"返回不是合法 JSON: {exc}",
                         "ms": round((time.perf_counter() - t0) * 1000, 1),
                         "usage": usage, "raw": text[:300]}
-            _record_usage(pt, ct)
             return {"ok": True, "data": data,
                     "usage": {"prompt_tokens": pt, "completion_tokens": ct},
                     "cost_usd": cost_usd(pt, ct),
                     "ms": round((time.perf_counter() - t0) * 1000, 1)}
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-            time.sleep(1.0 * (attempt + 1))
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
     return {"ok": False, "error": last_err or "未知错误",
             "ms": round((time.perf_counter() - t0) * 1000, 1), "usage": {}}
 
@@ -196,6 +264,7 @@ def _strip_fence(text: str) -> str:
     return t.strip()
 
 
+@_metered
 def chat_with_tools(messages: list[dict], tools: list[dict], *, timeout: float = 60.0,
                     retries: int = 1, temperature: float = 0.0) -> dict:
     """带工具的一轮对话（function calling）。
@@ -216,20 +285,22 @@ def chat_with_tools(messages: list[dict], tools: list[dict], *, timeout: float =
     t0 = time.perf_counter()
     for attempt in range(retries + 1):
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-                r = client.post(f"{_safe_base()}/chat/completions",
-                                json=payload, headers=headers)
+            with _client(timeout) as client:
+                url = f"{_safe_base()}/chat/completions"
+                r = client.post(url, json=payload, headers=headers)
+                if r.status_code == 400 and "parallel_tool_calls" in payload:
+                    payload.pop("parallel_tool_calls")
+                    left = timeout - (time.perf_counter() - t0)
+                    if left <= 0:
+                        return {"ok":False, "error":"模型请求超时"}
+                    r = client.post(url, json=payload, headers=headers, timeout=left)
             if r.status_code in (401, 403):
                 return {"ok": False, "error": f"鉴权失败 {r.status_code}", "fatal": True,
                         "ms": round((time.perf_counter() - t0) * 1000, 1), "usage": {}}
-            if r.status_code == 400 and "parallel_tool_calls" in payload:
-                # 提供商不认这个参数 → 去掉重试（不是错误，只是少了并行优化）
-                payload.pop("parallel_tool_calls", None)
-                last_err = "parallel_tool_calls 不被支持，已回退"
-                continue
             if r.status_code == 429 or r.status_code >= 500:
                 last_err = f"HTTP {r.status_code}"
-                time.sleep(1.5 * (attempt + 1))
+                if attempt < retries:
+                    time.sleep(1.5 * (attempt + 1))
                 continue
             r.raise_for_status()
             body = r.json()
@@ -244,11 +315,13 @@ def chat_with_tools(messages: list[dict], tools: list[dict], *, timeout: float =
                     "ms": round((time.perf_counter() - t0) * 1000, 1)}
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-            time.sleep(1.0 * (attempt + 1))
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
     return {"ok": False, "error": last_err or "未知错误",
             "ms": round((time.perf_counter() - t0) * 1000, 1), "usage": {}}
 
 # 普通文本生成
+@_metered
 def chat_text(messages: list[dict], *, timeout: float = 60.0) -> dict:
     """不带工具的一轮对话：用于"强制收尾作答"。"""
     if not configured():
@@ -258,7 +331,7 @@ def chat_text(messages: list[dict], *, timeout: float = 60.0) -> dict:
     headers = {"Authorization": f"Bearer {api_key()}", "Content-Type": "application/json"}
     t0 = time.perf_counter()
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+        with _client(timeout) as client:
             r = client.post(f"{_safe_base()}/chat/completions", json=payload, headers=headers)
         r.raise_for_status()
         body = r.json()
@@ -297,7 +370,7 @@ def chat_stream(messages: list[dict], *, timeout: float = 120.0,
     parts: list[str] = []
     pt = ct = 0
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+        with _client(timeout) as client:
             with client.stream("POST", f"{_safe_base()}/chat/completions",
                                json=payload, headers=headers) as r:
                 if r.status_code >= 400:

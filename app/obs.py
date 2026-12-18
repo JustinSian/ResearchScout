@@ -124,7 +124,9 @@ async def middleware(request, call_next):
         ms = round((time.perf_counter() - started) * 1000, 1)
         from app import tenant
 
-        inc("researchscout_http_requests_total",
-            {"path": request.url.path, "status": str(status)})
-        log("http_request", method=request.method, path=request.url.path,
+        # Use route templates for dynamic paths, keeping public probe labels even before routing.
+        fallback = request.url.path if request.url.path in {"/health", "/ready", "/status", "/"} else "other"
+        route = getattr(getattr(request, "scope", {}).get("route"), "path", fallback)
+        inc("researchscout_http_requests_total", {"path": route, "status": str(status)})
+        log("http_request", method=request.method, path=route,
             status=status, ms=ms, tenant=tenant.get_current())

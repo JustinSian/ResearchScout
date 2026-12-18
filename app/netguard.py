@@ -28,8 +28,7 @@ def _resolved_ips(host: str) -> list[str]:
     try:
         return [info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)]
     except socket.gaierror:
-        # 解析不了不等于安全：保存时放行（离线/内网 DNS 常见），
-        # 真正发请求前会再检查一次，那时解析结果才是可判定的。
+        # 未解析到地址时由调用者拒绝。
         return []
 
 
@@ -43,9 +42,15 @@ def check_url(url: str) -> str:
     if not host:
         raise UnsafeURLError("base_url is missing a host")
 
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or parsed.params:
+        raise UnsafeURLError("服务地址不能包含凭据、查询参数或片段")
+    if "\\" in raw or any(c.isspace() or ord(c)<32 for c in raw):
+        raise UnsafeURLError("服务地址格式错误")
     if host in _allowlist():
         return raw.rstrip("/")
 
+    if parsed.scheme != "https":
+        raise UnsafeURLError("外部模型服务必须使用 HTTPS")
     ips: list[str] = []
     try:
         literal = ipaddress.ip_address(host)
@@ -53,6 +58,8 @@ def check_url(url: str) -> str:
     except ValueError:
         ips = _resolved_ips(host)
 
+    if not ips:
+        raise UnsafeURLError("无法解析服务地址，请检查域名")
     for ip_str in ips:
         ip = ipaddress.ip_address(ip_str)
         if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved

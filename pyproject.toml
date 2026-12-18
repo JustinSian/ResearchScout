@@ -5,12 +5,15 @@ description = "学术专家检索 + 长期记忆 + 分层评测 + 受控自我�
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-    "fastapi==0.104.1",
-    "uvicorn==0.24.0",
-    "langgraph==1.2.18",
-    "numpy==1.26.4",
-    "transformers==4.45.0",
-    "onnxruntime==1.31.1",
+    "fastapi==0.116.1",
+    "uvicorn==0.35.0",
+    "httpx==0.28.1",
+    "pypinyin==0.55.0",
+    "langgraph==1.2.11",
+    "numpy==2.2.6",
+    "transformers==5.3.0",
+    "onnxruntime==1.22.1",
+    "tokenizers==0.22.2",
 ]
 
 [project.optional-dependencies]

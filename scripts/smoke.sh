@@ -1,25 +1,40 @@
 #!/usr/bin/env bash
-# 上线前 smoke：health / status / 一次真实对话。
-# 用法：BASE=http://127.0.0.1 bash scripts/smoke.sh
+# BASE=https://example.org ST_READ_KEY=... ST_USER_TOKEN=... bash scripts/smoke.sh
 set -euo pipefail
+python - <<'PY'
+import json, os, urllib.request
+from urllib.parse import urlparse
 
-BASE="${BASE:-http://127.0.0.1}"
-QUERY="${QUERY:-钟南山是谁}"
+base = os.getenv("BASE", "http://127.0.0.1:8020").rstrip("/")
+uri = urlparse(base)
+if uri.scheme != "https" and uri.hostname not in ("localhost", "127.0.0.1"):
+    raise SystemExit("Use HTTPS for a remote service")
+headers = {}
+for key, name in (("ST_READ_KEY", "X-API-Key"), ("ST_USER_TOKEN", "X-User-Token")):
+    if os.getenv(key):
+        headers[name] = os.environ[key]
 
-fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
 
-echo "[1/3] /health"
-health="$(curl -fsS --max-time 10 "$BASE/health")" || fail "/health 不可达"
-echo "$health" | grep -q '"ok"' || fail "/health 不是 ok: $health"
+def probe(path, data=None):
+    req = urllib.request.Request(base + path, headers=headers)
+    if data:
+        req.add_header("Content-Type", "application/json")
+        req.data = json.dumps(data).encode()
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=120) as response:
+        return json.load(response)
 
-echo "[2/3] /status"
-status="$(curl -fsS --max-time 10 "$BASE/status")" || fail "/status 不可达"
-echo "$status" | grep -q '"configured":true' || fail "/status 模型未配置"
-echo "$status" | grep -qE '"engine": ?"llm"' || fail "/status engine 不是 llm（检查 ST_CHAT_ENGINE）"
-
-echo "[3/3] /chat 真实对话"
-resp="$(curl -fsS --max-time 120 -G "$BASE/chat" \
-  --data-urlencode "q=$QUERY")" || fail "/chat 请求失败"
-echo "$resp" | grep -q "钟南山" || fail "/chat 未返回预期内容"
-
-echo "SMOKE OK"
+assert probe("/health")["status"] == "ok"
+assert probe("/ready")["status"] == "ready"
+status = probe("/status")
+print("engine", status["engine"])
+if status["data"]["demo_db"]:
+    assert probe("/collaboration?a=36171&b=36177")["total"] == 22
+# An explicit QUERY enables the model-billed probe. Classic always runs it.
+if status["engine"] == "classic" or os.getenv("QUERY"):
+    r = probe("/chat", {"q": os.getenv("QUERY", "钟南山是谁")})
+    assert not r.get("refused") and r["citations"] and r["engine"] == status["engine"]
+print("SMOKE OK")
+PY

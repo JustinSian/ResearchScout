@@ -89,6 +89,33 @@ def kind_of(name: str) -> str:
     return "unknown"
 
 
+def link_published(conn, pids):
+    """Attach new authors to normalized institutions inside the import transaction."""
+    if not pids or not set(NEW_COLS) <= {r[1] for r in conn.execute("PRAGMA table_info(institutions)")}:
+        return
+    if "inst_id" not in {r[1] for r in conn.execute("PRAGMA table_info(people)")}:
+        return
+    changed = set()
+    marks = ",".join("?" for _ in pids)
+    rows = conn.execute(f"""SELECT pid,last_inst FROM people WHERE pid IN ({marks})
+        AND status='published' AND inst_id IS NULL AND last_inst IS NOT NULL""",tuple(pids)).fetchall()
+    for pid, name in rows:
+        key = norm_key(name)
+        if not key:
+            continue
+        row = conn.execute("SELECT iid FROM institutions WHERE norm_key=?",(key,)).fetchone()
+        if row:
+            iid = row[0]
+        else:
+            iid = conn.execute("INSERT INTO institutions(name,norm_key,kind,variants_json) VALUES(?,?,?,?)",
+                        (name,key,kind_of(name),json.dumps([[name,1]],ensure_ascii=False))).lastrowid
+        conn.execute("UPDATE people SET inst_id=? WHERE pid=?",(iid, pid))
+        changed.add(iid)
+    conn.executemany("""UPDATE institutions SET people_count=(
+        SELECT COUNT(*) FROM people WHERE status='published' AND inst_id=?) WHERE iid=?""",
+        [(iid,iid) for iid in changed])
+
+
 def build(log=print) -> dict:
     """建 institutions 表并把 people.inst_id 回填（幂等）。"""
     init_db()

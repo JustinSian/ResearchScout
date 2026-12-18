@@ -86,7 +86,7 @@ def test_tool_schema_shape():
 def test_remember_tool_writes_memory(env):
     um, _sm = env
     from app.agent_llm import _run_tool
-    out = _run_tool("remember", {"key": "topic", "value": "单细胞测序"}, "u1", "s1")
+    out = _run_tool("remember", {"key": "topic", "value": "单细胞测序"}, "u1", "s1", orig="我研究单细胞测序")
     assert out["ok"] is True
     assert [f["value"] for f in um.facts("u1")] == ["单细胞测序"]
 

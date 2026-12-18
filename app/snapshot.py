@@ -6,12 +6,12 @@
 裁剪策略（默认 60 位专家 / 1,200 篇论文 / 目标 < 10 MB）：
 - 只保留有深档案的专家，按被引取前 N；
 - 论文 = 这些专家署名的论文（去重后截断），保留作者关联；
-- 边只保留两端都在人选里的；
+- 依据快照内共同署名重算合作边和篇数；
 - 期刊/机构只保留被引用到的行；
 - FTS 索引重建（不拷贝影子表，避免 schema 不一致）。
 
 用法：
-  python -m app.snapshot                          # 默认写到 data/snapshot/demo.db
+  python -m app.snapshot                          # 默认写到 data/snapshot/candidate.db
   python -m app.snapshot --people 60 --works 1200
 """
 from __future__ import annotations
@@ -54,8 +54,10 @@ def build(out: Path | None = None, people: int = 60, works: int = 1200,
           log=print) -> dict:
     src = sqlite3.connect(str(DB_PATH))
     src.row_factory = sqlite3.Row
-    out = out or (Path(__file__).resolve().parents[1] / "data" / "snapshot" / "demo.db")
+    out = out or (Path(__file__).resolve().parents[1] / "data" / "snapshot" / "candidate.db")
     out.parent.mkdir(parents=True, exist_ok=True)
+    if out.resolve() in (DB_PATH.resolve(), (Path(__file__).resolve().parents[1] / "data/snapshot/demo.db").resolve()):
+        raise ValueError("请使用独立的 --out 文件生成候选快照")
     if out.exists():
         out.unlink()
     dst = sqlite3.connect(str(out))
@@ -108,9 +110,6 @@ def build(out: Path | None = None, people: int = 60, works: int = 1200,
     counts["work_cluster"] = copy(
         f"SELECT * FROM work_cluster WHERE wid IN ({wh})",
         _insert_sql(src, "work_cluster"), tuple(wids))
-    counts["edges"] = copy(
-        f"SELECT * FROM edges WHERE a IN ({ph}) AND b IN ({ph})",
-        _insert_sql(src, "edges"), (*pids, *pids))
     counts["dossier"] = copy(f"SELECT * FROM dossier WHERE pid IN ({ph})",
                              _insert_sql(src, "dossier"), tuple(pids))
     counts["dossier_work"] = copy(
@@ -153,6 +152,9 @@ def build(out: Path | None = None, people: int = 60, works: int = 1200,
     #    （论文页显示 37 个作者、点进去 12 个 404）。演示库宁可少人，也要闭合。
     dst.execute("DELETE FROM work_authors WHERE pid NOT IN (SELECT pid FROM people)")
     dst.execute("DELETE FROM dossier_work WHERE pid NOT IN (SELECT pid FROM people)")
+
+    from app.sample import rebuild_counts
+    counts["edges"] = rebuild_counts(dst)
 
     # 修剪后的真实行数（counts 里记的是拷贝前的数量）
     counts["work_authors"] = dst.execute("SELECT COUNT(*) FROM work_authors").fetchone()[0]
